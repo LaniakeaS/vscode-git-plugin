@@ -1,0 +1,305 @@
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+
+const exec = promisify(execFile);
+const pageSize = 100;
+const objectId = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+
+function createGit(executable = 'git') {
+  return async (root, args, { onOutput, input, env, literalPaths = true, ...options } = {}) => {
+    const execution = exec(executable, ['--no-pager', ...(literalPaths ? ['--literal-pathspecs'] : []), ...args], {
+      cwd: root,
+      encoding: 'utf8',
+      maxBuffer: 20 * 1024 * 1024,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', ...env },
+      windowsHide: true,
+      ...options
+    });
+    if (input !== undefined) {
+      execution.child.stdin.on('error', () => {});
+      execution.child.stdin.end(input);
+    }
+    const { stdout, stderr } = await execution;
+    onOutput?.(stdout, stderr);
+    return stdout;
+  };
+}
+
+async function readRepository(git, root) {
+  const [head, rawRefs, status, remotes, headHash] = await Promise.all([
+    git(root, ['rev-parse', '--abbrev-ref', 'HEAD']).catch(async error => {
+      if (error.code === 128) return git(root, ['symbolic-ref', '--short', 'HEAD']);
+      throw error;
+    }),
+    git(root, ['for-each-ref',
+      '--format=%(refname)%00%(objectname)%00%(*objectname)%00%(symref)%00%(upstream)%00%(upstream:track)',
+      'refs/heads', 'refs/remotes', 'refs/tags']),
+    git(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all']),
+    git(root, ['remote']),
+    git(root, ['rev-parse', '--verify', '-q', 'HEAD']).catch(error => {
+      if (error.code === 1) return '';
+      throw error;
+    })
+  ]);
+  const refs = rawRefs.trimEnd().split('\n').filter(Boolean).flatMap(line => {
+    const [id, target, peeled, symbolic, upstream, track] = line.split('\0');
+    if (symbolic) return [];
+    const [, namespace, ...segments] = id.split('/');
+    return [{
+      id, name: segments.join('/'), type: namespace, target: peeled || target, upstream,
+      ahead: Number(/ahead (\d+)/.exec(track)?.[1] || 0),
+      behind: Number(/behind (\d+)/.exec(track)?.[1] || 0)
+    }];
+  });
+  return { head: head.trim(), headHash: headHash.trim(), refs, hasRemotes: Boolean(remotes.trim()), ...parseStatus(status) };
+}
+
+async function findMyBranches(git, root, refs, email) {
+  if (!email) return [];
+  const branches = refs.filter(item => item.type !== 'tags');
+  const matches = [];
+  const identity = email.toLowerCase();
+  let next = 0;
+  async function checkBranches() {
+    while (next < branches.length) {
+      const selected = branches[next++];
+      const otherTips = [...new Set(branches.filter(item => item !== selected).map(item => item.target))];
+      if (otherTips.includes(selected.target)) continue;
+      const revisions = [selected.target, ...otherTips.map(hash => '^' + hash)].join('\n') + '\n';
+      const authors = (await git(root, ['log', '--stdin', '--no-show-signature', '--format=%aE', '--'],
+        { input: revisions })).trim();
+      if (authors && authors.split('\n').every(author => author.toLowerCase() === identity)) matches.push(selected.id);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(4, branches.length) }, checkBranches));
+  return matches;
+}
+
+function parseStatus(raw) {
+  const fields = raw.split('\0');
+  const staged = [];
+  const unstaged = [];
+  for (let index = 0; index < fields.length && fields[index]; index++) {
+    const record = fields[index];
+    const [indexStatus, workingStatus] = record;
+    const path = record.slice(3);
+    const previous = /[RC]/.test(indexStatus + workingStatus) ? fields[++index] : undefined;
+    const conflict = ['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU'].includes(indexStatus + workingStatus);
+    if (conflict) {
+      unstaged.push({ status: 'U', path });
+    } else if (indexStatus === '?') {
+      unstaged.push({ status: '?', path });
+    } else {
+      if (indexStatus !== ' ') staged.push({ status: indexStatus, path, previous });
+      if (workingStatus !== ' ') {
+        const workingPrevious = /[RC]/.test(workingStatus) ? previous : undefined;
+        unstaged.push({ status: workingStatus, path, previous: workingPrevious });
+      }
+    }
+  }
+  return { staged, unstaged };
+}
+
+async function readLog(git, root, filters, offset = 0, limit = pageSize, range) {
+  const args = ['log', filters.sort === 'date' ? '--date-order' : '--topo-order', '-z', '--use-mailmap', '--no-show-signature',
+    '--format=%H%x00%P%x00%aN%x00%aI%x00%s', '--max-count=' + (limit + 1), '--skip=' + offset];
+  if (filters.firstParent) args.push('--first-parent');
+  if (filters.noMerges) args.push('--no-merges');
+  if (filters.query || filters.author) args.push(filters.regex ? '--extended-regexp' : '--fixed-strings');
+  if (!filters.matchCase) args.push('--regexp-ignore-case');
+  if (filters.query) args.push('--grep=' + filters.query);
+  if (filters.author) {
+    const author = filters.regex ? filters.author.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : filters.author;
+    args.push('--author=' + author);
+  }
+  if (filters.since) args.push('--since-as-filter=' + filters.since + 'T00:00:00');
+  if (filters.until) args.push('--until=' + filters.until + 'T23:59:59');
+  if (range) {
+    args.push(range);
+  } else if (filters.anchor || filters.ref) {
+    if (!filters.anchor && filters.ref === 'HEAD') {
+      try {
+        await git(root, ['rev-parse', '--verify', 'HEAD']);
+      } catch (error) {
+        if (error.code === 128) return { commits: [], hasMore: false };
+        throw error;
+      }
+    }
+    args.push(filters.anchor || filters.ref);
+  } else {
+    args.push('--exclude=refs/stash', '--all');
+    const head = await git(root, ['rev-parse', '--verify', 'HEAD']).catch(error => {
+      if (error.code === 128) return '';
+      throw error;
+    });
+    if (head) args.push(head.trim());
+  }
+  args.push('--');
+  if (filters.path) args.push(filters.path);
+  const fields = (await git(root, args)).split('\0');
+  const commits = [];
+  for (let index = 0; index + 4 < fields.length; index += 5) {
+    const [hash, parents, author, date, subject] = fields.slice(index, index + 5);
+    commits.push({ hash, parents: parents.split(' ').filter(Boolean), author, date, subject });
+  }
+  return { commits: commits.slice(0, limit), hasMore: commits.length > limit };
+}
+
+function parseChangedFiles(raw) {
+  const fields = raw.split('\0');
+  const files = [];
+  for (let index = 0; index < fields.length && fields[index];) {
+    const status = fields[index++][0];
+    const firstPath = fields[index++];
+    files.push(/[RC]/.test(status)
+      ? { status, previous: firstPath, path: fields[index++] }
+      : { status, path: firstPath });
+  }
+  return files;
+}
+
+async function readCommitMetadata(git, root, hash) {
+  const raw = await git(root, ['show', '--no-show-signature', '--no-patch',
+    '--format=format:%P%x00%aN%x00%aE%x00%aI%x00%B', hash, '--']);
+  const [parentList, author, email, date, message] = raw.split('\0');
+  const parents = parentList.split(' ').filter(Boolean);
+  return { hash, author, email, date, message: message.trimEnd(), parents };
+}
+
+async function readCommit(git, root, hash, parentIndex = 0) {
+  const detail = await readCommitMetadata(git, root, hash);
+  const { parents } = detail;
+  if (!Number.isInteger(parentIndex) || parentIndex < 0 || parentIndex >= Math.max(1, parents.length)) {
+    throw new Error('所选父提交无效。');
+  }
+  const parent = parents[parentIndex];
+  const args = parent
+    ? ['diff', '--name-status', '-z', '-M', parent, hash, '--']
+    : ['diff-tree', '--root', '--no-commit-id', '-r', '--name-status', '-z', '-M', hash, '--'];
+  const files = parseChangedFiles(await git(root, args));
+  return { ...detail, parentIndex, parent, files };
+}
+
+async function readComparison(git, root, revision, working) {
+  const before = (await git(root, ['rev-parse', '--verify', revision + '^{commit}'])).trim();
+  const after = working ? ':working' : (await git(root, ['rev-parse', '--verify', 'HEAD^{commit}'])).trim();
+  const args = ['diff', '--name-status', '-z', '-M', before, ...(working ? [] : [after]), '--'];
+  const files = parseChangedFiles(await git(root, args));
+  if (working) {
+    const untracked = await git(root, ['ls-files', '--others', '--exclude-standard', '-z']);
+    const untrackedPaths = new Set(untracked.split('\0').filter(Boolean));
+    for (const file of files) {
+      if (file.status === 'D' && untrackedPaths.has(file.path)) file.status = 'M';
+    }
+    const paths = new Set(files.flatMap(file => [file.path, file.previous]));
+    files.push(...[...untrackedPaths].filter(file => !paths.has(file))
+      .map(path => ({ status: '?', path })));
+    return { before, after, files };
+  }
+  const counts = await git(root, ['rev-list', '--left-right', '--count', before + '...' + after]);
+  const [selectedOnly, currentOnly] = counts.trim().split(/\s+/).map(Number);
+  return { before, after, files, selectedOnly, currentOnly };
+}
+
+async function readBranchComparison(git, root, before, after, offset = 0) {
+  const log = readLog(git, root, {}, offset, pageSize, before + '..' + after);
+  if (offset) return log;
+  const [page, files] = await Promise.all([log, readRevisionFiles(git, root, before, after)]);
+  return { ...page, files };
+}
+
+async function readRevisionFiles(git, root, before, after) {
+  return parseChangedFiles(await git(root, ['diff', '--name-status', '-z', '-M', before, after, '--']));
+}
+
+async function readCommitPatch(git, root, hash, parentIndex) {
+  const { parents } = await readCommitMetadata(git, root, hash);
+  const parent = parents[parentIndex];
+  if (parents.length && !parent) throw new Error('所选父提交无效。');
+  const flags = ['--binary', '--full-index', '--no-color', '--no-ext-diff', '--no-textconv',
+    '--src-prefix=a/', '--dst-prefix=b/', '-M'];
+  const args = parent ? ['diff', ...flags, parent, hash, '--']
+    : ['diff-tree', '--root', '--no-commit-id', '-r', '-p', ...flags, hash, '--'];
+  return git(root, args, { encoding: 'buffer' });
+}
+
+async function findCommitChildren(git, root, hash) {
+  const raw = await git(root, ['log', '--all', 'HEAD', '--no-show-signature',
+    '--ancestry-path=' + hash, '--format=%H %P', '^' + hash, '--']);
+  return raw.trim().split('\n').flatMap(line => {
+    const [child, ...parents] = line.split(' ');
+    return parents.includes(hash) ? [child] : [];
+  });
+}
+
+const shelfPrefix = '[Git Workbench Shelf] ';
+
+function shelfMessage(name, paths) {
+  return shelfPrefix + Buffer.from(JSON.stringify({ name, paths })).toString('base64url');
+}
+
+async function readStashes(git, root) {
+  const raw = await git(root, ['stash', 'list', '-z', '--format=%gd%x00%H%x00%aI%x00%gs']);
+  const fields = raw.split('\0');
+  const stashes = [];
+  for (let index = 0; index + 3 < fields.length; index += 4) {
+    const [selector, hash, date, subject] = fields.slice(index, index + 4);
+    const marker = subject.indexOf(shelfPrefix);
+    let metadata;
+    if (marker > -1) {
+      try {
+        const decoded = JSON.parse(Buffer.from(subject.slice(marker + shelfPrefix.length), 'base64url').toString());
+        if (typeof decoded.name === 'string' && Array.isArray(decoded.paths) && decoded.paths.every(file => typeof file === 'string')) {
+          metadata = decoded;
+        }
+      } catch {
+        // Ordinary stash descriptions can also contain the shelf prefix.
+      }
+    }
+    stashes.push({ selector, hash, date, name: metadata?.name || subject, shelf: Boolean(metadata), paths: metadata?.paths });
+  }
+  return stashes;
+}
+
+async function readStashFiles(git, root, hash) {
+  const detail = await readCommit(git, root, hash);
+  const files = detail.files.map(file => ({ ...file, before: detail.parent, after: hash }));
+  if (detail.parents[2]) {
+    const raw = await git(root, ['ls-tree', '-r', '-z', '--name-only', detail.parents[2]]);
+    for (const path of raw.split('\0').filter(Boolean)) {
+      files.push({ status: '?', path, after: detail.parents[2] });
+    }
+  }
+  return files;
+}
+
+async function restoreShelf(git, root, shelf) {
+  const patch = revision => git(root, ['diff', '--binary', '--full-index', '--no-color', '--no-ext-diff',
+    '--no-renames', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/', shelf.hash + '^1', revision, '--',
+    ...shelf.paths], { encoding: 'buffer' });
+  const [staged, working] = await Promise.all([patch(shelf.hash + '^2'), patch(shelf.hash)]);
+  const apply = (patch, flags) => {
+    if (!patch.length) return;
+    return git(root, ['apply', '--whitespace=nowarn', ...flags, '-'], { input: patch });
+  };
+
+  await Promise.all([apply(staged, ['--cached', '--check']), apply(working, ['--check'])]);
+  await apply(staged, ['--cached']);
+  try {
+    await apply(working, []);
+  } catch (error) {
+    try {
+      await apply(staged, ['--cached', '--reverse']);
+    } catch {
+      throw new Error('工作区恢复失败，暂存区已有并发改动。搁置快照仍保留，请检查暂存区。', { cause: error });
+    }
+    throw error;
+  }
+}
+
+function stagingPaths(file) {
+  return file.status === 'R' && file.previous ? [file.previous, file.path] : [file.path];
+}
+
+module.exports = { createGit, readRepository, readLog, readCommit, readComparison, readBranchComparison, readRevisionFiles,
+  readCommitMetadata, readCommitPatch, findCommitChildren, findMyBranches, readStashes, readStashFiles, shelfMessage, restoreShelf, stagingPaths, pageSize, objectId };

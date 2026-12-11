@@ -1,0 +1,88 @@
+{
+  "name": "git-workbench",
+  "displayName": "Git Workbench",
+  "description": "在 VS Code 中联动浏览分支、提交图、文件差异和暂存区。",
+  "version": "0.5.2",
+  "publisher": "local-workbench",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "SCM Providers"
+  ],
+  "main": "./src/extension.js",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "gitWorkbench",
+          "title": "Git Workbench",
+          "icon": "media/activity.svg"
+        }
+      ],
+      "panel": [
+        {
+          "id": "gitWorkbench-panel",
+          "title": "Git Workbench",
+          "icon": "media/activity.svg"
+        }
+      ]
+    },
+    "views": {
+      "gitWorkbench": [
+        {
+          "type": "webview",
+          "id": "gitWorkbench.workspaceChanges",
+          "name": "改动与搁置",
+          "icon": "media/activity.svg"
+        },
+        {
+          "id": "gitWorkbench.navigation",
+          "name": "编辑器页签",
+          "icon": "media/activity.svg",
+          "visibility": "collapsed"
+        }
+      ],
+      "gitWorkbench-panel": [
+        {
+          "type": "webview",
+          "id": "gitWorkbench.docked",
+          "name": "Git 日志",
+          "icon": "media/activity.svg"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "gitWorkbench.open",
+        "title": "打开 Git 工作台",
+        "category": "Git Workbench",
+        "icon": "$(git-commit)"
+      },
+      {
+        "command": "gitWorkbench.openBottom",
+        "title": "在底部全宽打开 Git 日志",
+        "category": "Git Workbench",
+        "icon": "$(layout-panel)"
+      }
+    ],
+    "menus": {
+      "scm/title": [
+        {
+          "command": "gitWorkbench.open",
+          "group": "navigation",
+          "when": "scmProvider == git"
+        }
+      ]
+    }
+  }
+}
