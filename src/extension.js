@@ -302,9 +302,10 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
       }
     }
     if (message.type === 'log') {
-      const { ref, anchor, offset } = data;
+      const { ref, anchor, offset, currentBranchHead } = data;
       if (ref && ref !== 'HEAD' && !/^refs\/(heads|remotes|tags)\/.+$/.test(ref)) throw new Error('分支或标签无效。');
       if (anchor && !objectId.test(anchor)) throw new Error('提交哈希无效。');
+      if (currentBranchHead && !objectId.test(currentBranchHead)) throw new Error('当前分支的提交哈希无效。');
       return readLog(git, root, data, Math.max(0, Number(offset) || 0));
     }
     if (message.type === 'detail' || (message.type === 'diff' && data.hash)) {

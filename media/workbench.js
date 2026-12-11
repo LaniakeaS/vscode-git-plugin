@@ -228,7 +228,12 @@ async function loadLog({ append = false, resetScroll = false, targetHash } = {})
   byId('logScroll').setAttribute('aria-busy', 'true');
   byId('loadMore').disabled = true;
   try {
-    const page = await call('log', { ...filters, ...graphOptions, ref, anchor: anchorHash, offset: append ? commits.length : 0 });
+    const { head, headHash } = state ?? {};
+    const browsingOtherBranch = head && head !== 'HEAD' && /^refs\/(heads|remotes)\//.test(ref) && ref !== 'refs/heads/' + head;
+    const page = await call('log', {
+      ...filters, ...graphOptions, ref, anchor: anchorHash, offset: append ? commits.length : 0,
+      currentBranchHead: browsingOtherBranch ? headHash : undefined
+    });
     if (version !== logVersion) return;
     commits = append ? commits.concat(page.commits) : page.commits;
     const nextHash = commits.find(commit => commit.hash === (targetHash || selectedHash))?.hash || commits[0]?.hash;
@@ -268,6 +273,12 @@ function renderLog() {
     const graph = drawGraph(rows[index], graphWidth);
     const subject = element('span', 'subject', commit.subject || '（无提交说明）');
     subject.title = commit.subject;
+    if (typeof commit.inCurrentBranch === 'boolean') {
+      const membership = (commit.inCurrentBranch ? '已包含在当前分支 ' : '尚未包含在当前分支 ') + state.head;
+      row.classList.toggle('in-current-branch', commit.inCurrentBranch);
+      row.setAttribute('aria-description', membership);
+      subject.title = subject.textContent + '\n' + membership;
+    }
     for (const item of labels.get(commit.hash) || []) {
       const chip = element('span', 'chip ' + item.type, item.name);
       chip.title = item.name;

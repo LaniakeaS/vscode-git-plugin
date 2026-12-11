@@ -218,6 +218,10 @@ h1 { margin: 0 5px 0 0; font-size: 17px; font-weight: 650; letter-spacing: -.25p
 }
 .table-head span:first-child { padding-left: 9px; }
 .commit-row { width: 100%; height: 34px; border: 0; border-radius: 0; }
+.commit-row.in-current-branch { box-shadow: inset 2px 0 var(--accent); }
+.commit-row.in-current-branch:not([aria-pressed="true"]):not(:hover) {
+  background: color-mix(in srgb, var(--accent) 14%, var(--editor));
+}
 .commit-row[aria-pressed="true"]:hover:not(:disabled), .ref[aria-pressed="true"]:hover:not(:disabled) { background: var(--active); }
 .commit-row[aria-pressed="true"] .metadata { color: inherit; opacity: .83; }
 .graph { display: block; width: var(--graph-width); height: 34px; }

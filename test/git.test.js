@@ -80,6 +80,31 @@ test('history paginates and filters branch, message, author and literal paths', 
   assert.equal(graph.rows.at(-1).edges.length, 0);
 });
 
+test('branch history marks current branch membership across pages and filters', async context => {
+  const { root, run } = await repository(context);
+  await run('commit', '--allow-empty', '-m', 'Shared base');
+  await run('switch', '-c', 'feature');
+  await run('commit', '--allow-empty', '-m', 'Shared feature');
+  await run('switch', 'main');
+  await run('commit', '--allow-empty', '-m', 'Main work');
+  await run('merge', '--no-ff', '--no-edit', 'feature');
+  const { headHash } = await readRepository(git, root);
+  await run('switch', 'feature');
+  await run('commit', '--allow-empty', '-m', 'Feature only');
+  await run('switch', 'main');
+  const filters = { ref: 'refs/heads/feature', currentBranchHead: headHash };
+
+  const first = await readLog(git, root, filters, 0, 1);
+  assert.equal(first.hasMore, true);
+  assert.deepEqual(first.commits.map(({ subject, inCurrentBranch }) => [subject, inCurrentBranch]), [['Feature only', false]]);
+  const second = await readLog(git, root, filters, 1, 2);
+  assert.deepEqual(second.commits.map(({ subject, inCurrentBranch }) => [subject, inCurrentBranch]), [
+    ['Shared feature', true], ['Shared base', true]
+  ]);
+  const filtered = await readLog(git, root, { ...filters, firstParent: true, query: 'Shared feature' });
+  assert.deepEqual(filtered.commits.map(({ subject, inCurrentBranch }) => [subject, inCurrentBranch]), [['Shared feature', true]]);
+});
+
 test('a staged rename keeps both paths and supports further unstaged edits', async context => {
   const { root, run, write } = await repository(context);
   await write('old name.txt', 'original\n');

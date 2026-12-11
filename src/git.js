@@ -142,7 +142,14 @@ async function readLog(git, root, filters, offset = 0, limit = pageSize, range) 
     const [hash, parents, author, date, subject] = fields.slice(index, index + 5);
     commits.push({ hash, parents: parents.split(' ').filter(Boolean), author, date, subject });
   }
-  return { commits: commits.slice(0, limit), hasMore: commits.length > limit };
+  const page = commits.slice(0, limit);
+  if (filters.currentBranchHead && page.length) {
+    const input = page.map(commit => commit.hash).join('\n') + '\n';
+    const outside = await git(root, ['rev-list', '--stdin', '^' + filters.currentBranchHead, '--'], { input });
+    const outsideCurrentBranch = new Set(outside.trim().split(/\r?\n/));
+    for (const commit of page) commit.inCurrentBranch = !outsideCurrentBranch.has(commit.hash);
+  }
+  return { commits: page, hasMore: commits.length > limit };
 }
 
 function parseChangedFiles(raw) {
