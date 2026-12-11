@@ -1,5 +1,6 @@
 const vscode = require('vscode');
 const path = require('node:path');
+const { constants: fsFlags } = require('node:fs');
 const fs = require('node:fs/promises');
 const { randomBytes } = require('node:crypto');
 const { createGit, readRepository, readLog, readCommit, readComparison, readBranchComparison, readRevisionFiles,
@@ -314,13 +315,13 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
       if (!file) throw new Error('这个文件已不在当前提交视图中。');
       return openDiff(root, file, detail.parent, detail.hash);
     }
-    if (message.type === 'diff') {
-      const state = await readRepository(git, root);
-      const files = data.staged ? state.staged : state.unstaged;
-      const file = files.find(item => item.path === data.path);
-      if (!file) throw new Error('文件状态已变更。请刷新后重试。');
-      if (file.status === 'U') {
-        return vscode.commands.executeCommand('vscode.open', vscode.Uri.file(path.join(root, file.path)));
+    if (['diff', 'openChangeFile', 'changeFileTimeline', 'copyChangePath'].includes(message.type)) {
+      const file = await findChangeFile(root, data);
+      if (message.type === 'copyChangePath') return vscode.env.clipboard.writeText(file.path);
+      if (message.type !== 'diff' || file.status === 'U') {
+        await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(path.join(root, file.path)));
+        if (message.type === 'changeFileTimeline') return vscode.commands.executeCommand('timeline.focus');
+        return;
       }
       const head = data.staged && file.status !== 'A'
         ? (await git(root, ['rev-parse', '--verify', 'HEAD'])).trim()
@@ -343,6 +344,13 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
       operationRoots.delete(root);
       surfaceEvents.fire({ event: 'changed', root });
     }
+  }
+
+  async function findChangeFile(root, data) {
+    const state = await readRepository(git, root);
+    const file = (data.staged ? state.staged : state.unstaged).find(item => item.path === data.path);
+    if (!file) throw new Error('文件状态已变更。请刷新后重试。');
+    return file;
   }
 
   async function selectedRef(root, id) {
@@ -565,6 +573,25 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
     };
     const run = (...args) => runGit(args);
     if (['shelve', 'stash', 'applyStash', 'dropStash'].includes(data.action)) return operateStash(root, data, runGit);
+    if (data.action === 'ignoreChange') {
+      const file = await findChangeFile(root, { path: data.path });
+      if (file.status !== '?') throw new Error('只有未跟踪的文件可以添加到 .gitignore。');
+      await ignoreWorkingFile(root, file.path);
+      logConsole(root, 'output', '已将「' + file.path + '」添加到 .gitignore');
+      return;
+    }
+    if (data.action === 'rollbackChange') {
+      const selection = { path: data.path };
+      const file = await findChangeFile(root, selection);
+      if (!['M', 'D', 'T'].includes(file.status)) throw new Error('此文件不能回滚未暂存改动。');
+      if (!await confirm('回滚「' + file.path + '」的未暂存改动？已暂存的内容会保留。', '回滚')) return;
+      const current = await findChangeFile(root, selection);
+      if (current.status !== file.status) {
+        throw new Error('确认期间文件状态已变更。请刷新后重试。');
+      }
+      requireSavedFile(path.join(root, current.path));
+      return run('restore', '--worktree', '--', current.path);
+    }
     if (data.action === 'stage' || data.action === 'unstage') {
       const state = await readRepository(git, root);
       const stage = data.action === 'stage';
@@ -708,6 +735,31 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
     view = nextView;
     if (ready) webview.postMessage({ event: 'view', view });
   };
+}
+
+function requireSavedFile(filename) {
+  if (vscode.workspace.textDocuments.some(document =>
+    document.isDirty && document.uri.scheme === 'file' && document.uri.fsPath === filename)) {
+    throw new Error('请先保存「' + path.basename(filename) + '」中的编辑，再重试。');
+  }
+}
+
+async function ignoreWorkingFile(root, file) {
+  if (/[\r\n]/.test(file)) throw new Error('.gitignore 无法按文件名忽略含换行的路径。');
+  const filename = path.join(root, '.gitignore');
+  requireSavedFile(filename);
+  const pattern = '/' + file.replace(/[\\*?[\] ]/g, '\\$&');
+  const handle = await fs.open(filename, fsFlags.O_APPEND | fsFlags.O_CREAT | fsFlags.O_RDWR | (fsFlags.O_NOFOLLOW ?? 0));
+  try {
+    const { size } = await handle.stat();
+    const tail = Buffer.alloc(2);
+    const { bytesRead } = await handle.read(tail, 0, tail.length, Math.max(0, size - tail.length));
+    const endsWithNewline = tail[bytesRead - 1] === 10;
+    const newline = endsWithNewline && tail[bytesRead - 2] === 13 ? '\r\n' : '\n';
+    await handle.appendFile((size && !endsWithNewline ? newline : '') + pattern + newline);
+  } finally {
+    await handle.close();
+  }
 }
 
 async function confirm(message, action) {

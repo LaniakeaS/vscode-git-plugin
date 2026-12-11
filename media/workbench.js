@@ -424,6 +424,16 @@ function fileRow(file, data, action, basename = file.path, openType = data.snaps
   }
   row.append(target);
   if (action) {
+    target.setAttribute('aria-haspopup', 'menu');
+    row.addEventListener('contextmenu', event => {
+      event.preventDefault();
+      showChangeFileMenu(file, data, action, target, { x: event.clientX, y: event.clientY });
+    });
+    row.addEventListener('keydown', event => {
+      if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
+      event.preventDefault();
+      showChangeFileMenu(file, data, action, target);
+    });
     const choose = element('input', 'choose-file');
     choose.type = 'checkbox';
     choose.dataset.path = file.path;
@@ -440,6 +450,33 @@ function fileRow(file, data, action, basename = file.path, openType = data.snaps
   return row;
 }
 
+function showChangeFileMenu(file, data, action, target, position) {
+  const repository = root;
+  const selection = { ...data, path: file.path };
+  const conflict = file.status === 'U';
+  const untracked = file.status === '?';
+  const canRollback = !data.staged && ['M', 'D', 'T'].includes(file.status);
+  const workingStatus = state.unstaged.find(item => item.path === file.path)?.status ?? file.status;
+  const canOpen = workingStatus !== 'D';
+  const request = (label, type) => ({ label, run: () => call(type, selection, repository) });
+  const operation = (label, name, args = selection) => ({
+    label, enabled: !busy, run: () => operate(name, args, repository)
+  });
+  const items = [
+    request(conflict ? '打开冲突文件' : '显示差异', 'diff'),
+    ...(canOpen && !conflict ? [request('在编辑器中打开', 'openChangeFile')] : []),
+    null,
+    operation(action === 'stage' ? '暂存' : '取消暂存', action),
+    ...(untracked ? [operation('添加到 .gitignore', 'ignoreChange')] : []),
+    ...(!untracked && !conflict ? [operation('搁置文件改动', 'shelve', { paths: [file.path] })] : []),
+    ...(canRollback ? [operation('回滚未暂存改动…', 'rollbackChange')] : []),
+    null,
+    ...(canOpen && !untracked ? [request('查看文件时间线', 'changeFileTimeline')] : []),
+    request('复制仓库相对路径', 'copyChangePath')
+  ];
+  openPopup(items, target, position);
+}
+
 function actionButton(label, action, data) {
   const node = button(label, '', () => operate(action, data));
   node.dataset.action = action;
@@ -453,6 +490,7 @@ function renderChanges() {
   }
   byId('changeCount').textContent = paths.size;
   const list = byId('changeLists');
+  if (popupTrigger && list.contains(popupTrigger)) closePopup(false);
   const collapsed = new Set([...list.querySelectorAll('.change-group-toggle[aria-expanded="false"]')]
     .map(toggle => toggle.getAttribute('aria-controls')));
   list.replaceChildren();
