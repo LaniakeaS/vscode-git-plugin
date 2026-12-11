@@ -1,13 +1,34 @@
 # Git Workbench
 
-在 VS Code 中把分支、提交图、文件差异和暂存区放到同一个编辑器页签。布局采用独立设计，日志浏览流程参考 IntelliJ IDEA 的 Git Log。
+在 VS Code 中把分支、提交图、文件差异和暂存区放到同一个编辑器页签。布局采用独立设计，日志浏览流程参考 JetBrains IntelliJ IDEA 的 Git Log。
+
+## 从源码打包
+
+打包需要 Git 和 Node.js 22 或更高版本（含 npm）。在终端运行以下命令：
+
+```sh
+git clone https://github.com/LaniakeaS/vscode-git-plugin.git
+cd vscode-git-plugin
+npx --yes @vscode/vsce@4.1.1 package
+```
+
+如果打包工具提示缺少 `repository` 字段或 `LICENSE` 文件，分别输入 `y` 继续。打包完成后，项目目录中会生成 `git-workbench-0.5.2.vsix`。文件名中的版本号取自 `package.json`。
+
+## 安装插件
+
+安装需要 VS Code 桌面版 1.90.0 或更高版本，使用时需要本机 Git。可以使用自行打包的 `.vsix`，也可以从 [GitHub Releases](https://github.com/LaniakeaS/vscode-git-plugin/releases/latest) 下载。
+
+在 VS Code 的扩展视图中，打开右上角的 `…` 菜单，选择「从 VSIX 安装…」，然后选中 `.vsix` 文件。如果终端已配置 `code` 命令，也可以在安装包所在目录运行：
+
+```sh
+code --install-extension git-workbench-0.5.2.vsix
+```
 
 ## 打开工作台
 
-1. 在扩展视图的菜单中选择「从 VSIX 安装」，安装 `git-workbench-0.5.2.vsix`。
-2. 打开包含 Git 仓库的文件夹。
-3. 点击 VS Code 左侧活动栏的 **Git Workbench** 图标，在侧栏查看改动、暂存并提交，或管理搁置。
-4. 点击 **底部全宽日志**，让日志和控制台占据窗口底部，编辑器继续留在上方。仍可通过命令面板打开独立的 Git 工作台编辑器页签。
+1. 打开包含 Git 仓库的文件夹。
+2. 点击 VS Code 左侧活动栏的 **Git Workbench** 图标，在侧栏查看改动、暂存并提交，或管理搁置。
+3. 点击 **底部全宽日志**，让日志和控制台占据窗口底部，编辑器继续留在上方。仍可通过命令面板打开独立的 Git 工作台编辑器页签。
 
 ## 日常用法
 
