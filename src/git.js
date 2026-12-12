@@ -1,4 +1,6 @@
 const { execFile } = require('node:child_process');
+const { access } = require('node:fs/promises');
+const path = require('node:path');
 const { promisify } = require('node:util');
 
 const exec = promisify(execFile);
@@ -98,6 +100,33 @@ function parseStatus(raw) {
     }
   }
   return { staged, unstaged };
+}
+
+async function readIntegration(git, root) {
+  const markers = ['rebase-merge', 'rebase-apply/rebasing', 'MERGE_HEAD'];
+  const paths = (await git(root, ['rev-parse', ...markers.flatMap(marker => ['--git-path', marker])]))
+    .trimEnd().split('\n');
+  const present = await Promise.all(paths.map(async filename => {
+    try {
+      await access(path.resolve(root, filename));
+      return true;
+    } catch (error) {
+      if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return false;
+      throw error;
+    }
+  }));
+  if (present[0] || present[1]) return 'rebase';
+  if (present[2]) return 'merge';
+}
+
+async function readConflictStages(git, root, filename) {
+  const output = await git(root, ['ls-files', '--unmerged', '-z', '--', filename]);
+  return new Map(output.split('\0').filter(Boolean).flatMap(record => {
+    const separator = record.indexOf('\t');
+    if (record.slice(separator + 1) !== filename) return [];
+    const [mode, hash, stage] = record.slice(0, separator).split(' ');
+    return [[Number(stage), { mode, hash }]];
+  }));
 }
 
 async function readLog(git, root, filters, offset = 0, limit = pageSize, range) {
@@ -308,5 +337,5 @@ function stagingPaths(file) {
   return file.status === 'R' && file.previous ? [file.previous, file.path] : [file.path];
 }
 
-module.exports = { createGit, readRepository, readLog, readCommit, readComparison, readBranchComparison, readRevisionFiles,
+module.exports = { createGit, readRepository, readIntegration, readConflictStages, readLog, readCommit, readComparison, readBranchComparison, readRevisionFiles,
   readCommitMetadata, readCommitPatch, findCommitChildren, findMyBranches, readStashes, readStashFiles, shelfMessage, restoreShelf, stagingPaths, pageSize, objectId };

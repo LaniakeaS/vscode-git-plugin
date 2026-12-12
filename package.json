@@ -21,6 +21,19 @@
     "virtualWorkspaces": false
   },
   "contributes": {
+    "configuration": {
+      "title": "Git Workbench",
+      "properties": {
+        "gitWorkbench.updateMethod": {
+          "type": "string",
+          "enum": ["merge", "rebase"],
+          "enumDescriptions": ["将上游提交合并到当前分支。", "将当前分支的本地提交重放到上游。"],
+          "default": "merge",
+          "scope": "resource",
+          "description": "更新当前分支时使用的策略。"
+        }
+      }
+    },
     "viewsContainers": {
       "activitybar": [
         {

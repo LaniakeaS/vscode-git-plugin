@@ -3,7 +3,7 @@ const path = require('node:path');
 const { constants: fsFlags } = require('node:fs');
 const fs = require('node:fs/promises');
 const { randomBytes } = require('node:crypto');
-const { createGit, readRepository, readLog, readCommit, readComparison, readBranchComparison, readRevisionFiles,
+const { createGit, readRepository, readIntegration, readConflictStages, readLog, readCommit, readComparison, readBranchComparison, readRevisionFiles,
   readCommitMetadata, readCommitPatch, findCommitChildren, findMyBranches, readStashes, readStashFiles, shelfMessage, restoreShelf,
   stagingPaths, objectId } = require('./git');
 
@@ -126,6 +126,8 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
   const repoListeners = new Map();
   const ownBranches = new Map();
   const dirty = new Set();
+  const integrationActions = new Set(['merge', 'rebase', 'checkoutRebase', 'updateRef', 'pullRef', 'pullRefRebase',
+    'pull', 'conflictContinue', 'conflictSkip', 'conflictAbort']);
   let changedTimer;
   let view = initialView || 'history';
   let ready = false;
@@ -198,7 +200,16 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
     if (message.type === 'openDock') return vscode.commands.executeCommand('gitWorkbench.openBottom', message.data?.view);
     if (!repositories.has(message.root)) throw new Error('此仓库已关闭。请刷新工作台。');
     const { root, data = {} } = message;
-    if (message.type === 'status') return readRepository(git, root);
+    if (message.type === 'status') {
+      const [state, integration] = await Promise.all([readRepository(git, root), readIntegration(git, root)]);
+      return { ...state, integration };
+    }
+    if (message.type === 'openConflict') {
+      const stages = await conflictStages(root, data.path);
+      const uri = vscode.Uri.file(path.join(root, data.path));
+      const editable = [2, 3].every(stage => /^100/.test(stages.get(stage)?.mode));
+      return vscode.commands.executeCommand(editable && repositories.get(root) ? 'git.openMergeEditor' : 'vscode.open', uri);
+    }
     if (message.type === 'console') return consoleEntries.get(root) || [];
     if (message.type === 'clearConsole') {
       consoleEntries.delete(root);
@@ -337,10 +348,18 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
     if (operationRoots.has(root)) throw new Error('该仓库中已有 Git 操作正在运行。');
     operationRoots.add(root);
     try {
-      return await operate(root, data);
-    } catch (error) {
-      logConsole(root, 'error', [error.stdout, error.stderr || error.message].filter(Boolean).join('\n'));
-      throw error;
+      const watchConflicts = integrationActions.has(data.action);
+      const existing = watchConflicts ? await git(root, ['ls-files', '--unmerged', '-z']) : '';
+      try {
+        return await operate(root, data);
+      } catch (error) {
+        logConsole(root, 'error', [error.stdout, error.stderr || error.message].filter(Boolean).join('\n'));
+        if (watchConflicts && (!existing || data.action === 'conflictSkip' || data.action === 'conflictAbort')) {
+          const conflicts = await git(root, ['ls-files', '--unmerged', '-z']).catch(() => '');
+          if (conflicts && conflicts !== existing) return { conflicts: true };
+        }
+        throw error;
+      }
     } finally {
       operationRoots.delete(root);
       surfaceEvents.fire({ event: 'changed', root });
@@ -359,6 +378,69 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
     const ref = refs.find(item => item.id === id);
     if (!ref) throw new Error('这个分支或标签已不存在。');
     return { head, refs, ref };
+  }
+
+  async function conflictStages(root, filename) {
+    if (typeof filename !== 'string' || !filename) throw new Error('请选择冲突文件。');
+    const stages = await readConflictStages(git, root, filename);
+    if (!stages.size) throw new Error('该文件的冲突已解决，请刷新工作台。');
+    return stages;
+  }
+
+  async function operateConflict(root, data, runGit) {
+    const integration = await readIntegration(git, root);
+    if (['acceptLocal', 'acceptIncoming', 'markResolved'].includes(data.action)) {
+      const paths = [...new Set(Array.isArray(data.paths) ? data.paths : [data.path])];
+      if (!paths.length) throw new Error('请选择冲突文件。');
+      const files = await Promise.all(paths.map(async filename => {
+        const stages = await conflictStages(root, filename);
+        requireSavedFile(path.join(root, filename));
+        return { filename, stages };
+      }));
+      if (data.action === 'markResolved') return runGit(['add', '-A', '--', ...paths]);
+      const stage = (data.action === 'acceptLocal') !== (integration === 'rebase') ? 2 : 3;
+      const label = data.action === 'acceptLocal'
+        ? (integration ? '接受我的版本' : '接受当前侧')
+        : (integration ? '接受对方版本' : '接受传入侧');
+      const target = paths.length === 1 ? '「' + paths[0] + '」' : paths.length + ' 个文件';
+      if (!await confirm(label + '并覆盖' + target + '的当前结果？', label)) return;
+      if (integration !== await readIntegration(git, root)) {
+        throw new Error('确认期间冲突状态已变化，请刷新工作台。');
+      }
+      for (const { filename, stages } of files) {
+        const current = await conflictStages(root, filename);
+        if (JSON.stringify([...stages]) !== JSON.stringify([...current])) {
+          throw new Error('确认期间「' + filename + '」的冲突状态已变化，请刷新工作台。');
+        }
+        requireSavedFile(path.join(root, filename));
+      }
+      for (const { filename, stages } of files) {
+        const selected = stages.get(stage);
+        if (!selected) {
+          await runGit(['rm', '-f', '--', filename]);
+        } else if (selected.mode === '160000') {
+          await runGit(['update-index', '--cacheinfo', selected.mode, selected.hash, filename]);
+        } else {
+          await runGit(['checkout', stage === 2 ? '--ours' : '--theirs', '--', filename]);
+          await runGit(['add', '--', filename]);
+        }
+      }
+      return;
+    }
+
+    if (!integration) throw new Error('没有正在进行的合并或变基。');
+    const abort = data.action === 'conflictAbort';
+    const skip = data.action === 'conflictSkip';
+    const label = integration === 'rebase' ? '变基' : '合并';
+    if (skip && integration !== 'rebase') throw new Error('只有变基可以跳过当前提交。');
+    if (abort || skip) {
+      const choice = abort ? '中止' + label : '跳过当前提交';
+      if (!await confirm(choice + '？', choice)) return;
+      if (integration !== await readIntegration(git, root)) throw new Error('确认期间 Git 操作已变化，请刷新工作台。');
+    } else if ((await git(root, ['ls-files', '--unmerged', '-z'])).length) {
+      throw new Error('请先解决所有冲突。');
+    }
+    return runGit([integration, abort ? '--abort' : skip ? '--skip' : '--continue'], { env: { GIT_EDITOR: 'true' } });
   }
 
   async function remoteRef(root, id) {
@@ -459,7 +541,40 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
     output.appendLine(entry.text);
   }
 
-  async function operateBranch(root, data, run) {
+  async function updateBranch(root, ref, current, runGit) {
+    const [remote, name] = await remoteRef(root, ref.upstream);
+    if (current) {
+      const method = vscode.workspace.getConfiguration('gitWorkbench', vscode.Uri.file(root)).get('updateMethod');
+      const strategy = method === 'rebase' ? ['--rebase'] : ['--no-rebase', '--no-edit'];
+      return runGit(['pull', ...strategy, '--autostash', '--', remote, name]);
+    }
+
+    const listing = await git(root, ['worktree', 'list', '--porcelain', '-z']);
+    const linked = listing.split('\0\0').map(entry => entry.split('\0'))
+      .filter(fields => fields.includes('branch ' + ref.id))
+      .map(fields => fields[0].slice('worktree '.length));
+    if (!linked.length) return runGit(['fetch', '--no-tags', '--', remote, 'refs/heads/' + name + ':' + ref.id]);
+
+    await runGit(['fetch', '--no-tags', '--', remote, 'refs/heads/' + name]);
+    const incoming = await resolveCommit(root, 'FETCH_HEAD');
+    for (const worktree of linked) {
+      if ((await git(worktree, ['rev-parse', '--symbolic-full-name', 'HEAD'])).trim() !== ref.id) {
+        throw new Error('工作树中的分支已切换，请重新更新。');
+      }
+      const [ahead, behind] = (await git(worktree, ['rev-list', '--left-right', '--count', 'HEAD...' + incoming])).trim()
+        .split(/\s+/).map(Number);
+      if (ahead && behind) {
+        vscode.window.showWarningMessage(ref.name + ' 在关联工作树中已分叉，请在该工作树中更新。', '打开工作树')
+          .then(choice => { if (choice) return vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(worktree), true); })
+          .then(undefined, error => vscode.window.showErrorMessage(error.message));
+        continue;
+      }
+      await runGit(['merge', '--ff-only', '--no-autostash', '--', incoming], undefined, worktree);
+    }
+  }
+
+  async function operateBranch(root, data, runGit) {
+    const run = (...args) => runGit(args);
     const { head, refs, ref } = await selectedRef(root, data.ref);
     const current = ref.type === 'heads' && ref.name === head;
     if (data.action === 'switch') {
@@ -488,12 +603,12 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
       const label = merge ? '合并' : '变基';
       const message = merge ? '将 ' + ref.name + ' 合并到当前分支？' : '将当前分支变基到 ' + ref.name + '？';
       if (await confirm(message, label)) return merge
-        ? run('merge', '--no-edit', '--', ref.id) : run('rebase', '--', ref.id);
+        ? run('merge', '--no-edit', '--autostash', '--', ref.id) : run('rebase', '--autostash', '--', ref.id);
       return;
     }
     if (data.action === 'checkoutRebase' && ref.type === 'heads' && !current && head !== 'HEAD') {
       if (await confirm('切换到 ' + ref.name + ' 并变基到 ' + head + '？', '切换并变基')) {
-        return run('rebase', '--', 'refs/heads/' + head, ref.name);
+        return run('rebase', '--autostash', '--', 'refs/heads/' + head, ref.name);
       }
       return;
     }
@@ -510,10 +625,7 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
       if (ref.type !== 'heads' || !ref.upstream?.startsWith('refs/remotes/')) {
         throw new Error('请选择跟踪远程上游的本地分支。');
       }
-      const [remote, name] = await remoteRef(root, ref.upstream);
-      if (current) return run('pull', '--ff-only', '--', remote, name);
-      // Git rejects non-fast-forwards and branches checked out in linked worktrees.
-      return run('fetch', '--no-tags', '--', remote, 'refs/heads/' + name + ':' + ref.id);
+      return updateBranch(root, ref, current, runGit);
     }
     if (data.action === 'fetchRef' || data.action === 'pullRef' || data.action === 'pullRefRebase' || data.action === 'pushRef') {
       if (data.action === 'pushRef' && ref.type !== 'heads') throw new Error('请选择本地分支。');
@@ -521,7 +633,8 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
       if (data.action === 'fetchRef') return run('fetch', '--', remote, name);
       if (data.action === 'pushRef') return run('push', '--', remote, ref.id + ':refs/heads/' + name);
       if (await confirm('将 ' + remote + '/' + name + ' 拉取到当前分支？', '拉取')) {
-        return run('pull', data.action === 'pullRefRebase' ? '--rebase' : '--no-rebase', '--', remote, name);
+        const strategy = data.action === 'pullRefRebase' ? ['--rebase'] : ['--no-rebase', '--no-edit'];
+        return run('pull', ...strategy, '--autostash', '--', remote, name);
       }
       return;
     }
@@ -568,11 +681,15 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
   }
 
   async function operate(root, data) {
-    const runGit = (args, options) => {
-      logConsole(root, 'command', '$ git ' + args.map(arg => /\s|["']/.test(arg) ? JSON.stringify(arg) : arg).join(' '));
-      return git(root, args, { ...options, onOutput: (stdout, stderr) => logConsole(root, 'output', [stdout, stderr].filter(Boolean).join('\n')) });
+    const runGit = (args, options, targetRoot = root) => {
+      logConsole(root, 'command', (targetRoot === root ? '$ git ' : targetRoot + ' · $ git ') +
+        args.map(arg => /\s|["']/.test(arg) ? JSON.stringify(arg) : arg).join(' '));
+      return git(targetRoot, args, { ...options, onOutput: (stdout, stderr) => logConsole(root, 'output', [stdout, stderr].filter(Boolean).join('\n')) });
     };
     const run = (...args) => runGit(args);
+    if (['acceptLocal', 'acceptIncoming', 'markResolved', 'conflictContinue', 'conflictSkip', 'conflictAbort'].includes(data.action)) {
+      return operateConflict(root, data, runGit);
+    }
     if (['shelve', 'stash', 'applyStash', 'dropStash'].includes(data.action)) return operateStash(root, data, runGit);
     if (data.action === 'ignoreChange') {
       const file = await findChangeFile(root, { path: data.path });
@@ -604,6 +721,7 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
       return stage ? run('add', '-A', '--', ...paths) : run('reset', '-q', '--', ...paths);
     }
     if (data.action === 'commit') {
+      if (await readIntegration(git, root)) throw new Error('请在冲突处理页继续或中止当前操作。');
       if (typeof data.message !== 'string' || !data.message.trim()) throw new Error('请输入提交说明。');
       if (data.amend && !await confirm('修正上一条提交？提交哈希会改变。', '修正提交')) return { cancelled: true };
       await run('commit', ...(data.amend ? ['--amend'] : []), '-m', data.message.trim());
@@ -616,7 +734,7 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
       }
     }
     if (['switch', 'merge', 'rebase', 'checkoutRebase', 'rename', 'delete', 'worktree', 'fetchRef', 'pullRef',
-      'pullRefRebase', 'pushRef', 'updateRef'].includes(data.action)) return operateBranch(root, data, run);
+      'pullRefRebase', 'pushRef', 'updateRef'].includes(data.action)) return operateBranch(root, data, runGit);
     if (data.action === 'index') return run('commit-graph', 'write', '--reachable');
     if (data.action === 'fetchAll') return run('fetch', '--all');
     if (data.action === 'branch' || data.action === 'branchFromCommit') {
@@ -691,6 +809,11 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
       return runGit(args, data.action === 'reword' ? { input: data.message } : undefined);
     }
     if (!['fetch', 'pull', 'push'].includes(data.action)) throw new Error('未知 Git 操作。');
+    if (data.action === 'pull') {
+      const { head, refs } = await readRepository(git, root);
+      const current = refs.find(ref => ref.id === 'refs/heads/' + head);
+      if (current?.upstream?.startsWith('refs/remotes/')) return updateBranch(root, current, true, runGit);
+    }
     const repo = repositories.get(root);
     if (repo) {
       if (data.action === 'push' && repo.state.HEAD && !repo.state.HEAD.upstream) {
@@ -818,6 +941,7 @@ function renderPage(webview, extensionUri, mode) {
   <div class="tabs" aria-label="工作台视图">
     <button id="historyTab" aria-pressed="true">提交历史</button>
     <button id="changesTab" aria-pressed="false">工作区改动 <span id="changeCount" class="count"></span></button>
+    <button id="conflictsTab" aria-pressed="false" hidden>冲突处理 <span id="conflictCount" class="count"></span></button>
     <button id="shelfTab" aria-pressed="false">搁置 / Stash</button>
     <button id="comparisonTab" aria-pressed="false" hidden>分支比较</button>
     <button id="closeComparison" aria-label="关闭分支比较" title="关闭分支比较" hidden>×</button>
@@ -901,6 +1025,32 @@ function renderPage(webview, extensionUri, mode) {
       <textarea id="message" placeholder="输入提交说明" required></textarea>
       <div class="commit-actions"><button type="submit" class="primary">提交暂存</button><button type="submit" value="push">提交并推送</button></div>
     </form>
+  </main>
+  <main id="conflicts" class="conflicts" hidden>
+    <div class="conflict-toolbar">
+      <strong id="conflictTitle"></strong>
+      <div class="conflict-actions">
+        <button id="continueConflict" class="primary">继续</button>
+        <button id="skipConflict">跳过提交</button>
+        <button id="abortConflict">中止</button>
+      </div>
+    </div>
+    <div class="conflict-body">
+      <section class="conflict-files" aria-label="冲突文件">
+        <div class="panel-title">冲突文件</div>
+        <select id="conflictFiles" multiple aria-label="选择冲突文件"></select>
+      </section>
+      <section class="conflict-detail" aria-label="文件处理">
+        <strong id="conflictFile"></strong>
+        <p id="conflictHint"></p>
+        <div class="conflict-actions">
+          <button id="manualConflict" class="primary">手动解决…</button>
+          <button id="acceptLocal">接受我的版本</button>
+          <button id="acceptIncoming">接受对方版本</button>
+          <button id="markResolved">标记为已解决</button>
+        </div>
+      </section>
+    </div>
   </main>
   <main id="shelf" class="shelf" hidden>
     <div class="shelf-header"><button id="shelfListButton" aria-pressed="true">搁置</button><button id="stashListButton" aria-pressed="false">Git Stash</button></div>

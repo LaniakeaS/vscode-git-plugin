@@ -26,6 +26,7 @@ let busy = false;
 let logVersion = 0;
 let detailVersion = 0;
 let refreshVersion = 0;
+let focusConflicts = false;
 
 function call(type, data, repository = root) {
   const id = ++requestId;
@@ -112,9 +113,69 @@ function showView() {
   byId('changes').hidden = !state || view !== 'changes';
   byId('console').hidden = !state || view !== 'console';
   byId('shelf').hidden = !state || view !== 'shelf';
-  Object.entries({ historyTab: 'history', changesTab: 'changes', shelfTab: 'shelf', consoleTab: 'console' }).forEach(([id, name]) => {
+  byId('conflicts').hidden = !state || view !== 'conflicts';
+  Object.entries({ historyTab: 'history', changesTab: 'changes', shelfTab: 'shelf', consoleTab: 'console',
+    conflictsTab: 'conflicts' }).forEach(([id, name]) => {
     byId(id).setAttribute('aria-pressed', String(view === name));
   });
+}
+
+function renderConflicts(files) {
+  const integration = state.integration;
+  const label = integration === 'rebase' ? '变基' : '合并';
+  const available = Boolean(integration || files.length);
+  byId('conflictCount').textContent = files.length || '';
+  byId('conflictsTab').hidden = !available;
+  byId('conflictTitle').textContent = integration ? label + '进行中' : '解决冲突';
+  byId('continueConflict').textContent = '继续' + label;
+  byId('continueConflict').hidden = !integration;
+  byId('skipConflict').hidden = integration !== 'rebase';
+  byId('abortConflict').textContent = '中止' + label;
+  byId('abortConflict').hidden = !integration;
+  const list = byId('conflictFiles');
+  const selected = new Set(selectedConflictPaths());
+  list.replaceChildren(...files.map(file => {
+    const item = element('option', 'conflict-file', file.path);
+    item.value = file.path;
+    item.selected = selected.has(file.path);
+    item.title = file.path;
+    return item;
+  }));
+  if (list.selectedIndex < 0 && list.options.length) list.selectedIndex = 0;
+  renderConflictFile();
+}
+
+function selectedConflictPaths() {
+  return Array.from(byId('conflictFiles').selectedOptions, option => option.value);
+}
+
+function renderConflictFile() {
+  const integration = state.integration;
+  const count = byId('conflictFiles').length;
+  const selected = selectedConflictPaths();
+  byId('manualConflict').parentElement.hidden = count === 0;
+  byId('acceptLocal').textContent = integration ? '接受我的版本' : '接受当前侧';
+  byId('acceptIncoming').textContent = integration ? '接受对方版本' : '接受传入侧';
+  byId('conflictFile').textContent = selected.length > 1 ? '已选 ' + selected.length + ' 个文件'
+    : selected[0] || (count ? '请选择冲突文件' : '所有冲突已解决');
+  byId('conflictHint').textContent = count
+    ? integration === 'rebase' ? '我的版本来自正在重放的提交，对方版本来自变基目标及已重放的提交。'
+      : integration === 'merge' ? '我的版本来自当前分支，对方版本来自正在合并的分支。'
+        : '选择保留的一侧，或手动编辑结果。'
+    : integration === 'rebase' ? '继续变基以完成操作。' : '继续合并以完成操作。';
+  syncConflictButtons(count);
+}
+
+function syncConflictButtons(count) {
+  const selected = selectedConflictPaths().length;
+  byId('conflictFiles').disabled = busy;
+  byId('continueConflict').disabled = busy || count > 0;
+  byId('skipConflict').disabled = busy;
+  byId('abortConflict').disabled = busy;
+  byId('manualConflict').disabled = busy || selected !== 1;
+  for (const id of ['acceptLocal', 'acceptIncoming', 'markResolved']) {
+    byId(id).disabled = busy || !selected;
+  }
 }
 
 async function refresh(nextRoot = root) {
@@ -151,6 +212,9 @@ async function refresh(nextRoot = root) {
     byId('message').value = drafts.get(root) || '';
     byId('commits').replaceChildren();
     renderDetail();
+    byId('conflictFiles').replaceChildren();
+    byId('conflictsTab').hidden = true;
+    if (view === 'conflicts') view = 'history';
     state = undefined;
     ++logVersion;
     ++detailVersion;
@@ -165,7 +229,17 @@ async function refresh(nextRoot = root) {
   if (!root) return;
   const nextState = await call('status');
   if (version !== refreshVersion) return;
+  const hadConflicts = state?.unstaged.some(file => file.status === 'U');
   state = nextState;
+  const conflicts = state.unstaged.filter(file => file.status === 'U');
+  renderConflicts(conflicts);
+  if (conflicts.length && (!hadConflicts || focusConflicts)) {
+    view = 'conflicts';
+    closePopup(false);
+  } else if (!conflicts.length && !state.integration && view === 'conflicts') {
+    view = surface.contains('surface-sidebar') ? 'changes' : 'history';
+  }
+  focusConflicts = false;
   if (ref !== 'HEAD' && !state.refs.some(item => item.id === ref)) ref = '';
   if (selectedRefId && selectedRefId !== 'HEAD' && !state.refs.some(item => item.id === selectedRefId)) selectedRefId = 'HEAD';
   byId('head').textContent = state.head === 'HEAD' ? '分离 HEAD' : state.head;
@@ -191,10 +265,12 @@ function syncButtons() {
       (action === 'stage' && !state.unstaged.length) || (action === 'unstage' && !state.staged.length);
   });
   for (const node of document.querySelectorAll('.tool-button')) node.sync();
+  syncConflictButtons(state?.unstaged.filter(file => file.status === 'U').length || 0);
   const amend = byId('amendCommit');
   amend.disabled = busy || !state || (state.head !== 'HEAD' && !state.refs.some(item => item.type === 'heads' && item.name === state.head));
   for (const submit of byId('commitForm').querySelectorAll('button[type="submit"]')) {
-    submit.disabled = busy || (!state?.staged.length && !(amend.checked && !amend.disabled));
+    submit.disabled = busy || Boolean(state?.integration) ||
+      (!state?.staged.length && !(amend.checked && !amend.disabled));
   }
   byId('shelveSelected').disabled = busy || !state || ![...state.staged, ...state.unstaged].some(file =>
     file.status !== '?' && file.status !== 'U' && chosenFiles.has(file.path));
@@ -505,8 +581,14 @@ function renderChanges() {
   const collapsed = new Set([...list.querySelectorAll('.change-group-toggle[aria-expanded="false"]')]
     .map(toggle => toggle.getAttribute('aria-controls')));
   list.replaceChildren();
+  const conflicts = state.unstaged.filter(file => file.status === 'U');
+  if (conflicts.length || state.integration) {
+    const resolution = button(conflicts.length ? '合并冲突 · ' + conflicts.length + ' 个文件' : '继续处理 Git 操作',
+      'change-conflicts-link', () => setView('conflicts'));
+    list.append(resolution);
+  }
   const groups = [
-    ['tracked', '更改', 'stage', state.unstaged.filter(file => file.status !== '?')],
+    ['tracked', '更改', 'stage', state.unstaged.filter(file => file.status !== '?' && file.status !== 'U')],
     ['untracked', '未进行版本管理的文件', 'stage', state.unstaged.filter(file => file.status === '?')],
     ['staged', '已暂存', 'unstage', state.staged]
   ];
@@ -542,7 +624,7 @@ function renderChanges() {
     group.append(heading, rows);
     list.append(group);
   }
-  if (!paths.size) list.append(element('div', 'hint', '没有工作区改动。'));
+  if (!paths.size && !state.integration) list.append(element('div', 'hint', '没有工作区改动。'));
   syncButtons();
 }
 
@@ -596,6 +678,7 @@ async function operate(action, data = {}, operationRoot = root) {
   syncButtons();
   try {
     const result = await call('operation', { action, ...data }, operationRoot);
+    if (result?.conflicts) focusConflicts = true;
     if (action === 'commit' && result?.committed) {
       drafts.delete(operationRoot);
       if (root === operationRoot && byId('message').value === data.message) byId('message').value = '';
@@ -617,6 +700,22 @@ repoSelect.addEventListener('change', () => refresh(repoSelect.value).catch(repo
 byId('refSearch').addEventListener('input', renderRefs);
 byId('historyTab').addEventListener('click', () => setView('history'));
 byId('changesTab').addEventListener('click', () => setView('changes'));
+byId('conflictsTab').addEventListener('click', () => setView('conflicts'));
+byId('conflictFiles').addEventListener('change', renderConflictFile);
+const openSelectedConflict = () => {
+  const selected = selectedConflictPaths();
+  if (!busy && selected.length === 1) call('openConflict', { path: selected[0] }).catch(report);
+};
+byId('conflictFiles').addEventListener('dblclick', openSelectedConflict);
+byId('manualConflict').addEventListener('click', openSelectedConflict);
+for (const id of ['acceptLocal', 'acceptIncoming', 'markResolved']) {
+  byId(id).addEventListener('click', () => operate(id, { paths: selectedConflictPaths() }));
+}
+for (const [id, action] of Object.entries({
+  continueConflict: 'conflictContinue', skipConflict: 'conflictSkip', abortConflict: 'conflictAbort'
+})) {
+  byId(id).addEventListener('click', () => operate(action));
+}
 byId('consoleTab').addEventListener('click', () => setView('console'));
 byId('shelfTab').addEventListener('click', () => setView('shelf'));
 byId('shelfListButton').addEventListener('click', () => setShelfFilter(true));

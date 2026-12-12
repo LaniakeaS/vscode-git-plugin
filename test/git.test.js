@@ -3,7 +3,7 @@ const { mkdtemp, writeFile, rename, rm } = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
-const { createGit, readRepository, readLog, readCommit, stagingPaths } = require('../src/git');
+const { createGit, readRepository, readIntegration, readConflictStages, readLog, readCommit, stagingPaths } = require('../src/git');
 const { layoutGraph } = require('../media/graph');
 
 const git = createGit();
@@ -18,6 +18,36 @@ async function repository(context) {
   await run('config', 'commit.gpgsign', 'false');
   return { root, run, write: (file, content) => writeFile(path.join(root, file), content) };
 }
+
+test('merge and rebase expose their live Git state and conflict stages', async context => {
+  const { root, run, write } = await repository(context);
+  const filename = 'report [draft].txt';
+  await write(filename, 'base\n');
+  await run('add', '--', filename);
+  await run('commit', '-m', 'base');
+  await run('switch', '-c', 'topic');
+  await run('rm', '--', filename);
+  await run('commit', '-m', 'delete report');
+  await run('switch', 'main');
+  await write(filename, 'edited on main\n');
+  await run('add', '--', filename);
+  await run('commit', '-m', 'edit report');
+
+  await assert.rejects(run('merge', '--no-edit', '--', 'topic'));
+  assert.equal(await readIntegration(git, root), 'merge');
+  assert.deepEqual([...(await readConflictStages(git, root, filename)).keys()], [1, 2]);
+  assert.equal((await readConflictStages(git, root, filename + '.other')).size, 0);
+  await run('merge', '--abort');
+  assert.equal(await readIntegration(git, root), undefined);
+
+  await run('switch', 'topic');
+  await assert.rejects(run('rebase', '--merge', '--', 'main'));
+  assert.equal(await readIntegration(git, root), 'rebase');
+  assert.deepEqual([...(await readConflictStages(git, root, filename)).keys()], [1, 2]);
+  await run('rebase', '--abort');
+  assert.equal(await readIntegration(git, root), undefined);
+  assert.equal((await readConflictStages(git, root, filename)).size, 0);
+});
 
 test('an unborn branch can stage and unstage a literal filename and show an empty log', async context => {
   const { root, run, write } = await repository(context);
