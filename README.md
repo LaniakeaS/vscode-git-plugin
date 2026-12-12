@@ -18,7 +18,7 @@ cd vscode-git-plugin
 npx --yes @vscode/vsce@4.1.1 package
 ```
 
-如果打包工具提示缺少 `repository` 字段或 `LICENSE` 文件，分别输入 `y` 继续。打包完成后，项目目录中会生成 `git-workbench-0.5.4.vsix`。文件名中的版本号取自 `package.json`。
+如果打包工具提示缺少 `repository` 字段或 `LICENSE` 文件，分别输入 `y` 继续。打包完成后，项目目录中会生成 `git-workbench-0.5.5.vsix`。文件名中的版本号取自 `package.json`。
 
 ## 安装插件
 
@@ -27,7 +27,7 @@ npx --yes @vscode/vsce@4.1.1 package
 在 VS Code 的扩展视图中，打开右上角的 `…` 菜单，选择「从 VSIX 安装…」，然后选中 `.vsix` 文件。如果终端已配置 `code` 命令，也可以在安装包所在目录运行：
 
 ```sh
-code --install-extension git-workbench-0.5.4.vsix
+code --install-extension git-workbench-0.5.5.vsix
 ```
 
 ## 打开工作台

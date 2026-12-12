@@ -2,7 +2,7 @@
   "name": "git-workbench",
   "displayName": "Git Workbench",
   "description": "在 VS Code 中联动浏览分支、提交图、文件差异和暂存区。",
-  "version": "0.5.4",
+  "version": "0.5.5",
   "publisher": "local-workbench",
   "engines": {
     "vscode": "^1.90.0"
