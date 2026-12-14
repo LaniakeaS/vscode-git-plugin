@@ -308,3 +308,42 @@ test('normal stashes can be distinguished from shelves and preview untracked fil
   assert.equal(file.path, 'untracked.txt');
   assert.equal(await run('show', file.after + ':' + file.path), 'stashed untracked\n');
 });
+
+test('long graph edges have matching jump arrows without reserving a lane', () => {
+  const commits = Array.from({ length: 31 }, (_, index) => ({
+    hash: String(index), parents: index < 30 ? [String(index + 1)] : []
+  }));
+  commits[0].parents.unshift('30');
+  const { rows, width } = layoutGraph(commits);
+  assert.equal(width, 2);
+  assert.equal(rows[0].edges.length, 2);
+  assert.ok(rows.every(row => !row.through.length));
+  assert.deepEqual(rows[1].arrows.map(arrow => arrow.target), ['30']);
+  assert.deepEqual(rows[29].arrows.map(arrow => arrow.target), ['0']);
+  assert.equal(rows[1].arrows[0].color, rows[29].arrows[0].color);
+  assert.equal(rows[30].incoming, true);
+  commits[0].parents[0] = '29';
+  const short = layoutGraph(commits);
+  assert.equal(short.rows[0].edges.length, 2);
+  assert.equal(short.rows[1].arrows.length, 0);
+});
+
+test('only offer jumps to unloaded parents when more unfiltered history is available', () => {
+  const commits = Array.from({ length: 30 }, (_, index) => ({
+    hash: String(index), parents: [String(index + 1)]
+  }));
+  commits[0].parents.push('older');
+  assert.equal(layoutGraph(commits).rows[1].arrows.length, 0);
+  const { rows } = layoutGraph(commits, true);
+  assert.deepEqual(rows[1].arrows.map(arrow => arrow.target), ['older']);
+  assert.equal(rows.at(-1).arrows.length, 0);
+});
+
+test('consecutive long edges reuse arrow columns without overlapping', () => {
+  const commits = Array.from({ length: 40 }, (_, index) => ({
+    hash: String(index), parents: index < 10 ? [String(index + 30)] : []
+  }));
+  const { rows, width } = layoutGraph(commits);
+  assert.equal(width, 3);
+  assert.notEqual(rows[1].arrows[0].column, rows[1].edges[0].column);
+});

@@ -225,6 +225,21 @@ h1 { margin: 0 5px 0 0; font-size: 17px; font-weight: 650; letter-spacing: -.25p
 .commit-row[aria-pressed="true"]:hover:not(:disabled), .ref[aria-pressed="true"]:hover:not(:disabled) { background: var(--active); }
 .commit-row[aria-pressed="true"] .metadata { color: inherit; opacity: .83; }
 .graph { display: block; width: var(--graph-width); height: 34px; }
+.graph-arrows { position: relative; }
+.graph-jump { position: absolute; top: 0; width: 10px; height: 100%; }
+.graph-jump.up { transform: rotate(180deg); }
+.graph-jump::before, .graph-jump::after { content: ""; position: absolute; }
+.graph-jump::before { left: 4px; top: 0; bottom: 5px; width: 2px; background: currentColor; }
+.graph-jump::after {
+  left: 1px;
+  bottom: 5px;
+  width: 6px;
+  height: 6px;
+  border-right: 2px solid;
+  border-bottom: 2px solid;
+  transform: rotate(45deg);
+}
+.graph-jump:hover { background: color-mix(in srgb, currentColor 20%, transparent); }
 .chip {
   display: inline-block;
   vertical-align: middle;

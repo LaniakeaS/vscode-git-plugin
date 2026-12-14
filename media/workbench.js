@@ -314,8 +314,8 @@ async function loadLog({ append = false, resetScroll = false, targetHash } = {})
     commits = append ? commits.concat(page.commits) : page.commits;
     const nextHash = commits.find(commit => commit.hash === (targetHash || selectedHash))?.hash || commits[0]?.hash;
     if (resetScroll) byId('logScroll').scrollTop = 0;
-    renderLog();
     byId('loadMore').hidden = !page.hasMore;
+    renderLog();
     if (!append) await selectCommit(nextHash, nextHash === selectedHash ? selectedParent : 0);
   } finally {
     if (version === logVersion) {
@@ -328,7 +328,9 @@ async function loadLog({ append = false, resetScroll = false, targetHash } = {})
 
 function renderLog() {
   const list = byId('commits');
-  const { rows, width } = layoutGraph(commits);
+  const filtered = graphOptions.firstParent || graphOptions.noMerges ||
+    filters.query || filters.author || filters.path || filters.since || filters.until;
+  const { rows, width } = layoutGraph(commits, !filtered && !byId('loadMore').hidden);
   const graphWidth = Math.max(48, width * 10 + 14);
   const scroll = byId('logScroll');
   scroll.style.setProperty('--graph-width', graphWidth + 'px');
@@ -398,12 +400,31 @@ function drawGraph(row, width) {
   };
   for (const lane of row.through) line(lane.column, 0, lane.column, height, lane.color);
   if (row.incoming) line(row.column, 0, row.column, middle, row.color);
-  for (const edge of row.edges) line(row.column, middle, edge.column, height, edge.color);
+  for (const edge of row.edges) line(row.column, middle, edge.column, edge.up ? 0 : height, edge.color);
   context.beginPath();
   context.fillStyle = color(row.color);
   context.arc(x(row.column), middle, 3.4, 0, 2 * Math.PI);
   context.fill();
-  return canvas;
+  if (!row.arrows.length) return canvas;
+  const graph = element('span', 'graph-arrows');
+  graph.append(canvas);
+  for (const arrow of row.arrows) {
+    const jump = element('span', 'graph-jump');
+    jump.style.left = x(arrow.column) - 5 + 'px';
+    jump.style.color = color(arrow.color);
+    jump.classList.toggle('up', arrow.up);
+    jump.title = (arrow.up ? '跳转到子提交 ' : '跳转到父提交 ') + arrow.target.slice(0, 8);
+    jump.addEventListener('click', event => {
+      event.stopPropagation();
+      const target = byId('commits').querySelector('[data-hash="' + arrow.target + '"]');
+      if (!target) return jumpTo(arrow.target).catch(report);
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: 'center' });
+      selectCommit(arrow.target).catch(report);
+    });
+    graph.append(jump);
+  }
+  return graph;
 }
 
 async function selectCommit(hash, parentIndex = 0) {

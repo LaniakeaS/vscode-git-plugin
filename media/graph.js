@@ -1,5 +1,8 @@
 (function () {
-  function layoutGraph(commits) {
+  const longEdgeSize = 30;
+
+  function layoutGraph(commits, hasMore = false) {
+    const longEdges = [];
     const lanes = [];
     const rows = [];
     let color = 0;
@@ -22,7 +25,13 @@
       lanes[column] = null;
       const edges = [];
       for (const [parentIndex, parent] of commit.parents.entries()) {
-        if ((positions.get(parent) ?? -1) <= row) continue;
+        const parentRow = positions.get(parent);
+        if (parentRow === undefined && !hasMore) continue;
+        if ((parentRow ?? commits.length) - row >= longEdgeSize) {
+          longEdges.push({ row, parentRow, parent, color: parentIndex === 0 ? node.color : color++ });
+          continue;
+        }
+        if (parentRow === undefined || parentRow <= row) continue;
         let target = lanes.findIndex(lane => lane?.hash === parent);
         if (target < 0) {
           target = parentIndex === 0 && lanes[column] === null ? column : lanes.indexOf(null);
@@ -32,8 +41,27 @@
         edges.push({ column: target, color: lanes[target].color });
       }
       width = Math.max(width, lanes.length);
+      rows.push({ column, color: node.color, incoming, through, edges, arrows: [] });
       while (lanes.length && lanes.at(-1) === null) lanes.pop();
-      rows.push({ column, color: node.color, incoming, through, edges });
+    }
+
+    // Only reserve space on the two rows touched by each arrow.
+    function addArrow(endpoint, direction, target, color) {
+      const node = rows[endpoint];
+      const adjacent = rows[endpoint + direction];
+      const occupied = new Set([node.column, adjacent.column]);
+      for (const row of [node, adjacent]) {
+        for (const line of [...row.through, ...row.edges, ...row.arrows]) occupied.add(line.column);
+      }
+      let column = node.column + 1;
+      while (occupied.has(column)) column++;
+      width = Math.max(width, column + 1);
+      node.edges.push({ column, color, up: direction < 0 });
+      adjacent.arrows.push({ column, color, up: direction < 0, target });
+    }
+    for (const edge of longEdges) {
+      addArrow(edge.row, 1, edge.parent, edge.color);
+      if (edge.parentRow !== undefined) addArrow(edge.parentRow, -1, commits[edge.row].hash, edge.color);
     }
     return { rows, width };
   }
