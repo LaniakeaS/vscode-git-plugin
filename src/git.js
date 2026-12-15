@@ -248,15 +248,29 @@ async function readRevisionFiles(git, root, before, after) {
   return parseChangedFiles(await git(root, ['diff', '--name-status', '-z', '-M', before, after, '--']));
 }
 
+const patchFlags = ['--binary', '--full-index', '--no-color', '--no-ext-diff', '--no-textconv',
+  '--src-prefix=a/', '--dst-prefix=b/', '-M'];
+
 async function readCommitPatch(git, root, hash, parentIndex) {
   const { parents } = await readCommitMetadata(git, root, hash);
   const parent = parents[parentIndex];
   if (parents.length && !parent) throw new Error('所选父提交无效。');
-  const flags = ['--binary', '--full-index', '--no-color', '--no-ext-diff', '--no-textconv',
-    '--src-prefix=a/', '--dst-prefix=b/', '-M'];
-  const args = parent ? ['diff', ...flags, parent, hash, '--']
-    : ['diff-tree', '--root', '--no-commit-id', '-r', '-p', ...flags, hash, '--'];
+  const args = parent ? ['diff', ...patchFlags, parent, hash, '--']
+    : ['diff-tree', '--root', '--no-commit-id', '-r', '-p', ...patchFlags, hash, '--'];
   return git(root, args, { encoding: 'buffer' });
+}
+
+async function readChangePatch(git, root, file, staged) {
+  const options = { encoding: 'buffer' };
+  if (file.status === '?') {
+    try {
+      return await git(root, ['diff', '--no-index', ...patchFlags, '--', '/dev/null', file.path], options);
+    } catch (error) {
+      if (error.code === 1 && error.stdout.length && !error.stderr.length) return error.stdout;
+      throw error;
+    }
+  }
+  return git(root, ['diff', ...patchFlags, ...(staged ? ['--cached'] : []), '--', ...stagingPaths(file)], options);
 }
 
 async function findCommitChildren(git, root, hash) {
@@ -338,4 +352,5 @@ function stagingPaths(file) {
 }
 
 module.exports = { createGit, readRepository, readIntegration, readConflictStages, readLog, readCommit, readComparison, readBranchComparison, readRevisionFiles,
-  readCommitMetadata, readCommitPatch, findCommitChildren, findMyBranches, readStashes, readStashFiles, shelfMessage, restoreShelf, stagingPaths, pageSize, objectId };
+  readCommitMetadata, readCommitPatch, readChangePatch, findCommitChildren, findMyBranches, readStashes, readStashFiles,
+  shelfMessage, restoreShelf, stagingPaths, pageSize, objectId };

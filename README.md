@@ -19,7 +19,7 @@ npx --yes @vscode/vsce@4.1.1 package \
   --baseImagesUrl https://github.com/LaniakeaS/vscode-git-plugin/raw/main/
 ```
 
-如果打包工具提示缺少 `repository` 字段或 `LICENSE` 文件，分别输入 `y` 继续。打包完成后，项目目录中会生成 `git-workbench-0.5.6.vsix`。文件名中的版本号取自 `package.json`。
+如果打包工具提示缺少 `repository` 字段或 `LICENSE` 文件，分别输入 `y` 继续。打包完成后，项目目录中会生成 `git-workbench-0.5.8.vsix`。文件名中的版本号取自 `package.json`。
 
 ## 安装插件
 
@@ -28,7 +28,7 @@ npx --yes @vscode/vsce@4.1.1 package \
 在 VS Code 的扩展视图中，打开右上角的 `…` 菜单，选择「从 VSIX 安装…」，然后选中 `.vsix` 文件。如果终端已配置 `code` 命令，也可以在安装包所在目录运行：
 
 ```sh
-code --install-extension git-workbench-0.5.6.vsix
+code --install-extension git-workbench-0.5.8.vsix
 ```
 
 ## 打开工作台
@@ -53,7 +53,7 @@ code --install-extension git-workbench-0.5.6.vsix
 
   ![底部 Git 日志中的选中提交、右侧变更文件和上方差异编辑器](docs/screenshots/history-diff.png)
 
-- **工作区改动**按「更改」「未进行版本管理的文件」和「已暂存」分组。分组可折叠或整组勾选，文件名旁显示所在目录。点击文件查看差异，可单文件或批量暂存、取消暂存，再提交索引里的改动。右键文件可按状态查看差异、打开文件、暂存或取消暂存、搁置、回滚未暂存改动，或将未跟踪文件加入 `.gitignore`。
+- **工作区改动**按「更改」「未进行版本管理的文件」和「已暂存」分组。右键文件可在当前或独立窗口查看差异、比较 HEAD／暂存区／工作区、导出或复制补丁、保存单个文件到 Git Stash、搁置、回滚未暂存改动，或将本地文件移到废纸篓。未跟踪文件可以只暂存空文件并保留工作区内容，也可以加入 `.gitignore`。冲突文件的右键菜单可以打开合并编辑器或接受其中一侧。
 - **Git 操作**支持创建、切换及合并分支，获取、拉取、推送，以及拣选或还原提交。工作区有多个 Git 仓库时，可从顶部切换。
 - **更新分支**和顶部的「拉取」可在 VS Code 设置中通过 `gitWorkbench.updateMethod` 为当前跟踪分支选择 Merge（默认）或 Rebase。更新时 Git 会临时保存需要保护的已跟踪改动，并在操作完成后尝试恢复。关联工作树中的分支可以直接快进，分叉时可从通知打开对应工作树继续处理。
 - **冲突处理**会在合并或变基遇到冲突时自动打开。可多选文件接受一侧版本，也可以打开 VS Code 的三方合并编辑器逐块处理。解决全部冲突后点击「继续合并」或「继续变基」，需要取消时点击「中止合并」或「中止变基」。切走后可从「工作区改动」重新打开。

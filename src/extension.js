@@ -4,7 +4,7 @@ const { constants: fsFlags } = require('node:fs');
 const fs = require('node:fs/promises');
 const { randomBytes } = require('node:crypto');
 const { createGit, readRepository, readIntegration, readConflictStages, readLog, readCommit, readComparison, readBranchComparison, readRevisionFiles,
-  readCommitMetadata, readCommitPatch, findCommitChildren, findMyBranches, readStashes, readStashFiles, shelfMessage, restoreShelf,
+  readCommitMetadata, readCommitPatch, readChangePatch, findCommitChildren, findMyBranches, readStashes, readStashFiles, shelfMessage, restoreShelf,
   stagingPaths, objectId } = require('./git');
 
 const scheme = 'git-workbench-revision';
@@ -327,19 +327,46 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
       if (!file) throw new Error('这个文件已不在当前提交视图中。');
       return openDiff(root, file, detail.parent, detail.hash);
     }
-    if (['diff', 'openChangeFile', 'changeFileTimeline', 'copyChangePath'].includes(message.type)) {
-      const file = await findChangeFile(root, data);
+    if (['diff', 'compareChangeVersions', 'exportChangePatch', 'copyChangePatch',
+      'openChangeFile', 'changeFileTimeline', 'copyChangePath'].includes(message.type)) {
+      const state = await readRepository(git, root);
+      const file = findChangeFileInState(state, data);
       if (message.type === 'copyChangePath') return vscode.env.clipboard.writeText(file.path);
-      if (message.type !== 'diff' || file.status === 'U') {
+      if (message.type === 'exportChangePatch' || message.type === 'copyChangePatch') {
+        if (file.status === 'U') throw new Error('请先解决文件冲突。');
+        const patch = await readChangePatch(git, root, file, data.staged);
+        if (!patch.length) throw new Error('该文件已没有可导出的改动。');
+        if (message.type === 'copyChangePatch') return vscode.env.clipboard.writeText(patch.toString('utf8'));
+        const uri = await vscode.window.showSaveDialog({
+          defaultUri: vscode.Uri.file(path.join(root, file.path + '.patch')),
+          filters: { 'Git Patch': ['patch'] }
+        });
+        if (uri) await vscode.workspace.fs.writeFile(uri, patch);
+        return;
+      }
+      if (message.type === 'openChangeFile' || message.type === 'changeFileTimeline' || file.status === 'U') {
         await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(path.join(root, file.path)));
         if (message.type === 'changeFileTimeline') return vscode.commands.executeCommand('timeline.focus');
         return;
       }
-      const head = data.staged && file.status !== 'A'
-        ? (await git(root, ['rev-parse', '--verify', 'HEAD'])).trim()
-        : '';
-      return openDiff(root, file, data.staged ? head : file.status === '?' ? '' : ':index',
-        data.staged ? ':index' : ':working');
+      if (message.type === 'compareChangeVersions') {
+        const staged = state.staged.find(item => item.path === file.path);
+        const working = state.unstaged.find(item => item.path === file.path);
+        if (state.headHash && staged?.status !== 'A' && staged?.status !== 'D' &&
+            !['?', 'A', 'D'].includes(working?.status)) {
+          const local = vscode.Uri.file(path.join(root, file.path));
+          const head = revisionUri(root, state.headHash, staged?.previous || working?.previous || file.path);
+          const index = revisionUri(root, ':index', working?.previous || file.path).with({ fragment: Date.now().toString() });
+          return vscode.commands.executeCommand('vscode.changes', '比较三个版本 · ' + file.path, [
+            [revisionUri(root, '', 'HEAD → 暂存区'), head, index],
+            [revisionUri(root, '', '暂存区 → 工作区'), index, local]
+          ]);
+        }
+      }
+      await openDiff(root, file, data.staged ? state.headHash : file.status === '?' ? '' : ':index',
+        data.staged ? ':index' : ':working', data.newWindow ? { preview: false } : undefined);
+      if (data.newWindow) return vscode.commands.executeCommand('workbench.action.moveEditorToNewWindow');
+      return;
     }
     if (message.type === 'copy' && objectId.test(data.hash)) {
       return vscode.env.clipboard.writeText(data.hash);
@@ -367,7 +394,10 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
   }
 
   async function findChangeFile(root, data) {
-    const state = await readRepository(git, root);
+    return findChangeFileInState(await readRepository(git, root), data);
+  }
+
+  function findChangeFileInState(state, data) {
     const file = (data.staged ? state.staged : state.unstaged).find(item => item.path === data.path);
     if (!file) throw new Error('文件状态已变更。请刷新后重试。');
     return file;
@@ -649,14 +679,30 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
   }
 
   async function operateStash(root, data, runGit) {
-    if (data.action === 'shelve' || data.action === 'stash') {
+    if (data.action === 'shelve' || data.action === 'stash' || data.action === 'stashChange') {
       const shelf = data.action === 'shelve';
-      const label = shelf ? '搁置所选改动' : '保存 Git Stash';
+      const single = data.action === 'stashChange';
+      const label = shelf ? '搁置所选改动' : single ? '将文件保存到 Git Stash' : '保存 Git Stash';
       const name = (await vscode.window.showInputBox({
         title: label, prompt: '输入快照名称', value: shelf ? '搁置改动' : '工作区快照'
       }))?.trim();
       if (!name) return;
       const state = await readRepository(git, root);
+      if (single) {
+        const file = findChangeFileInState(state, data);
+        if (file.status === 'U' || state.unstaged.some(item => item.path === file.path && item.status === 'U')) {
+          throw new Error('请先解决文件冲突。');
+        }
+        const changes = [...state.staged, ...state.unstaged].filter(item => item.path === file.path);
+        const paths = [...new Set(changes.flatMap(stagingPaths))];
+        for (const filename of paths) requireSavedFile(path.join(root, filename));
+        await runGit(['stash', 'push', '--include-untracked', '-m', name, '--',
+          ...paths.map(filename => ':(literal)' + filename)], { literalPaths: false });
+        if (state.staged.some(item => !paths.includes(item.path))) {
+          void vscode.window.showWarningMessage('其他文件的暂存内容也可能写入 Git Stash，并仍保留在暂存区。');
+        }
+        return;
+      }
       if (!shelf) return runGit(['stash', 'push', '--include-untracked', '-m', name], { literalPaths: false });
       const paths = new Set(Array.isArray(data.paths) ? data.paths : []);
       const selected = [...state.staged, ...state.unstaged].filter(file => file.status !== '?' && paths.has(file.path));
@@ -690,12 +736,36 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
     if (['acceptLocal', 'acceptIncoming', 'markResolved', 'conflictContinue', 'conflictSkip', 'conflictAbort'].includes(data.action)) {
       return operateConflict(root, data, runGit);
     }
-    if (['shelve', 'stash', 'applyStash', 'dropStash'].includes(data.action)) return operateStash(root, data, runGit);
+    if (['shelve', 'stash', 'stashChange', 'applyStash', 'dropStash'].includes(data.action)) return operateStash(root, data, runGit);
     if (data.action === 'ignoreChange') {
       const file = await findChangeFile(root, { path: data.path });
       if (file.status !== '?') throw new Error('只有未跟踪的文件可以添加到 .gitignore。');
       await ignoreWorkingFile(root, file.path);
       logConsole(root, 'output', '已将「' + file.path + '」添加到 .gitignore');
+      return;
+    }
+    if (data.action === 'stageEmpty') {
+      const file = await findChangeFile(root, { path: data.path });
+      if (file.status !== '?') throw new Error('只有未跟踪的文件可以暂存为空文件。');
+      const emptyBlob = (await runGit(['hash-object', '-w', '--stdin'], { input: '' })).trim();
+      return run('update-index', '--add', '--cacheinfo', '100644,' + emptyBlob + ',' + file.path);
+    }
+    if (data.action === 'deleteChange') {
+      const file = await findChangeFile(root, data);
+      const filename = path.join(root, file.path);
+      const entry = await fs.lstat(filename);
+      if (!entry.isFile() && !entry.isSymbolicLink()) throw new Error('只能删除文件或符号链接。');
+      requireSavedFile(filename);
+      if (!await confirm('将「' + file.path + '」移到废纸篓？已暂存的内容会保留。', '移到废纸篓')) return;
+      const current = await findChangeFile(root, data);
+      const currentEntry = await fs.lstat(filename);
+      if (file.status !== current.status || entry.dev !== currentEntry.dev || entry.ino !== currentEntry.ino ||
+          entry.ctimeMs !== currentEntry.ctimeMs) {
+        throw new Error('确认期间文件已变更。请刷新后重试。');
+      }
+      requireSavedFile(filename);
+      await vscode.workspace.fs.delete(vscode.Uri.file(filename), { recursive: false, useTrash: true });
+      logConsole(root, 'output', '已将「' + file.path + '」移到废纸篓');
       return;
     }
     if (data.action === 'rollbackChange') {
@@ -898,7 +968,7 @@ function revisionUri(root, revision, file) {
   });
 }
 
-async function openDiff(root, file, before, after) {
+async function openDiff(root, file, before, after, options) {
   const leftPath = file.previous || file.path;
   const left = revisionUri(root, file.status === 'A' || file.status === '?' ? '' : before, leftPath);
   const working = after === ':working' && file.status !== 'D';
@@ -907,10 +977,10 @@ async function openDiff(root, file, before, after) {
   if (!working && after === ':index') {
     // Open index snapshots under a fresh URI after each index change.
     const snapshot = Date.now().toString();
-    return vscode.commands.executeCommand('vscode.diff', left, right.with({ fragment: snapshot }), file.path);
+    return vscode.commands.executeCommand('vscode.diff', left, right.with({ fragment: snapshot }), file.path, options);
   }
   return vscode.commands.executeCommand('vscode.diff',
-    before === ':index' ? left.with({ fragment: Date.now().toString() }) : left, right, file.path);
+    before === ':index' ? left.with({ fragment: Date.now().toString() }) : left, right, file.path, options);
 }
 
 function renderPage(webview, extensionUri, mode) {

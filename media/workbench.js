@@ -566,19 +566,29 @@ function showChangeFileMenu(file, data, action, target, position) {
   const canRollback = !data.staged && ['M', 'D', 'T'].includes(file.status);
   const workingStatus = state.unstaged.find(item => item.path === file.path)?.status ?? file.status;
   const canOpen = workingStatus !== 'D';
+  const integration = state.integration;
   const request = (label, type) => ({ label, run: () => call(type, selection, repository) });
   const operation = (label, name, args = selection) => ({
     label, enabled: !busy, run: () => operate(name, args, repository)
   });
   const items = [
-    request(conflict ? '打开冲突文件' : '显示差异', 'diff'),
+    ...(conflict ? [
+      request('打开合并编辑器', 'openConflict'),
+      operation(integration ? '接受我的版本…' : '接受当前侧…', 'acceptLocal'),
+      operation(integration ? '接受对方版本…' : '接受传入侧…', 'acceptIncoming')
+    ] : [request('显示差异', 'diff'),
+      { label: '在新窗口中显示差异', run: () => call('diff', { ...selection, newWindow: true }, repository) },
+      request('比较 HEAD、暂存区和工作区', 'compareChangeVersions')]),
     ...(canOpen && !conflict ? [request('在编辑器中打开', 'openChangeFile')] : []),
     null,
     operation(action === 'stage' ? '暂存' : '取消暂存', action),
-    ...(untracked ? [operation('添加到 .gitignore', 'ignoreChange')] : []),
+    ...(untracked ? [operation('仅暂存空文件', 'stageEmpty'), operation('添加到 .gitignore', 'ignoreChange')] : []),
+    ...(!conflict ? [operation('将文件保存到 Git Stash…', 'stashChange')] : []),
     ...(!untracked && !conflict ? [operation('搁置文件改动', 'shelve', { paths: [file.path] })] : []),
     ...(canRollback ? [operation('回滚未暂存改动…', 'rollbackChange')] : []),
+    ...(canOpen ? [operation('删除文件…', 'deleteChange')] : []),
     null,
+    ...(!conflict ? [request('导出补丁…', 'exportChangePatch'), request('复制补丁', 'copyChangePatch')] : []),
     ...(canOpen && !untracked ? [request('查看文件时间线', 'changeFileTimeline')] : []),
     request('复制仓库相对路径', 'copyChangePath')
   ];

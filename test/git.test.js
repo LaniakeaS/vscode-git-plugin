@@ -3,7 +3,7 @@ const { mkdtemp, writeFile, rename, rm } = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
-const { createGit, readRepository, readIntegration, readConflictStages, readLog, readCommit, stagingPaths } = require('../src/git');
+const { createGit, readRepository, readIntegration, readConflictStages, readLog, readCommit, readChangePatch, stagingPaths } = require('../src/git');
 const { layoutGraph } = require('../media/graph');
 
 const git = createGit();
@@ -147,9 +147,26 @@ test('a staged rename keeps both paths and supports further unstaged edits', asy
   assert.deepEqual(state.staged, [{ status: 'R', path: 'new name.txt', previous: 'old name.txt' }]);
   assert.deepEqual(state.unstaged, [{ status: 'M', path: 'new name.txt', previous: undefined }]);
   assert.deepEqual(stagingPaths(state.staged[0]), ['old name.txt', 'new name.txt']);
+  const stagedPatch = (await readChangePatch(git, root, state.staged[0], true)).toString();
+  assert.match(stagedPatch, /rename from old name\.txt/);
+  assert.doesNotMatch(stagedPatch, /new content after staging/);
+  const workingPatch = (await readChangePatch(git, root, state.unstaged[0], false)).toString();
+  assert.match(workingPatch, /^\+new content after staging$/m);
   await run('commit', '-m', 'Rename');
   const hash = (await run('rev-parse', 'HEAD')).trim();
   assert.deepEqual((await readCommit(git, root, hash)).files, [{ status: 'R', previous: 'old name.txt', path: 'new name.txt' }]);
+});
+
+test('an untracked binary file exports an applicable patch without changing the index', async context => {
+  const { root, run, write } = await repository(context);
+  const filename = 'new [draft].bin';
+  await write(filename, Buffer.from([0, 128, 255]));
+  const [file] = (await readRepository(git, root)).unstaged;
+  const patch = await readChangePatch(git, root, file, false);
+  assert.match(patch.toString(), /GIT binary patch/);
+  assert.equal(await run('ls-files'), '');
+  await rm(path.join(root, filename));
+  await git(root, ['apply', '--check', '-'], { input: patch });
 });
 
 test('a detached HEAD commit remains visible in the all-commits view', async context => {
