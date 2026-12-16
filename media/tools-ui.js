@@ -260,21 +260,30 @@ async function jumpTo(value, optional = false) {
   const repository = root;
   const target = await call('resolve', { value, optional });
   if (!target || repository !== root) return false;
-  if (!commits.some(commit => commit.hash === target.hash)) {
+  const hasTarget = () => commits.some(commit => commit.hash === target.hash);
+  if (!hasTarget() && !target.ref && (loadingLog || !byId('loadMore').hidden)) {
+    if (!await loadLog({ append: !loadingLog, targetHash: target.hash })) return true;
+  }
+  const restricted = ref || anchorHash || Object.keys(filters).length || graphOptions.firstParent || graphOptions.noMerges;
+  if (!hasTarget() && (restricted || target.ref)) {
     filters = {};
     anchorHash = '';
     filtersForm.reset();
     byId('dateFilter').textContent = '日期';
     graphOptions.noMerges = false;
+    graphOptions.firstParent = false;
     ref = target.ref;
     byId('branchFilter').value = ref;
-    anchorHash = target.hash;
-    await loadLog({ resetScroll: true, targetHash: target.hash });
+    if (!await loadLog({ targetHash: target.hash })) return true;
   }
-  if (!commits.some(commit => commit.hash === target.hash)) return;
+  // A commit reachable only through the reflog is absent from --all.
+  if (!hasTarget()) {
+    anchorHash = target.hash;
+    if (!await loadLog({ targetHash: target.hash })) return true;
+  }
   const row = byId('commits').querySelector('[data-hash="' + target.hash + '"]');
-  row?.focus();
-  row?.scrollIntoView({ block: 'nearest' });
+  row?.focus({ preventScroll: true });
+  row?.scrollIntoView({ block: 'center' });
   if (selectedHash !== target.hash) await selectCommit(target.hash);
   return true;
 }

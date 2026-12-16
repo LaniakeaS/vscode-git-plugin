@@ -306,17 +306,23 @@ async function loadLog({ append = false, resetScroll = false, targetHash } = {})
   try {
     const { head, headHash } = state ?? {};
     const browsingOtherBranch = head && head !== 'HEAD' && /^refs\/(heads|remotes)\//.test(ref) && ref !== 'refs/heads/' + head;
-    const page = await call('log', {
-      ...filters, ...graphOptions, ref, anchor: anchorHash, offset: append ? commits.length : 0,
-      currentBranchHead: browsingOtherBranch ? headHash : undefined
-    });
-    if (version !== logVersion) return;
-    commits = append ? commits.concat(page.commits) : page.commits;
+    const loaded = append ? commits.slice() : [];
+    let page;
+    do {
+      page = await call('log', {
+        ...filters, ...graphOptions, ref, anchor: anchorHash, offset: loaded.length,
+        currentBranchHead: browsingOtherBranch ? headHash : undefined
+      });
+      if (version !== logVersion) return;
+      loaded.push(...page.commits);
+    } while (targetHash && page.hasMore && !page.commits.some(commit => commit.hash === targetHash));
+    commits = loaded;
     const nextHash = commits.find(commit => commit.hash === (targetHash || selectedHash))?.hash || commits[0]?.hash;
     if (resetScroll) byId('logScroll').scrollTop = 0;
     byId('loadMore').hidden = !page.hasMore;
     renderLog();
-    if (!append) await selectCommit(nextHash, nextHash === selectedHash ? selectedParent : 0);
+    if (append || targetHash) return true;
+    await selectCommit(nextHash, nextHash === selectedHash ? selectedParent : 0);
   } finally {
     if (version === logVersion) {
       loadingLog = false;
