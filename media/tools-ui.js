@@ -10,6 +10,34 @@ let anchorHash = '';
 let popupTrigger;
 let branchesHidden = false;
 
+function savePreferences(data) {
+  call('preferences', data).catch(report);
+}
+
+function saveDisclosure() {
+  savePreferences({ disclosure: [...disclosureState].map(([repository, groups]) => [repository, [...groups]]) });
+}
+
+function restorePreferences(saved) {
+  if (saved.favorites) favorites = saved.favorites;
+  if (saved.disclosure) {
+    for (const [repository, groups] of saved.disclosure) disclosureState.set(repository, new Map(groups));
+  }
+  Object.assign(branchOptions, saved.branchOptions);
+  Object.assign(graphOptions, saved.graphOptions);
+  Object.assign(displayOptions, saved.displayOptions);
+  if (saved.branchesHidden !== undefined) setBranchVisibility(!saved.branchesHidden, true);
+  if (saved.groupFiles !== undefined) {
+    groupFiles = saved.groupFiles;
+    renderCommitFiles();
+  }
+  if (!state || surface.contains('surface-sidebar')) return;
+  if (saved.branchOptions?.mine) refreshMyBranches().then(renderRefs).catch(report);
+  if (saved.branchOptions || saved.disclosure || saved.favorites) renderRefs();
+  if (saved.graphOptions) loadLog({ preserve: true }).catch(report);
+  else if (saved.displayOptions) renderLog();
+}
+
 function activeRef() {
   return state?.refs.find(item => item.id === selectedRefId);
 }
@@ -72,7 +100,7 @@ function setFavorite(item) {
   if (saved.has(item.id)) saved.delete(item.id);
   else saved.add(item.id);
   favorites[root] = [...saved];
-  vscode.setState({ favorites });
+  savePreferences({ favorites });
   renderRefs();
 }
 
@@ -80,10 +108,12 @@ function isFavorite(item) {
   return favorites[root]?.includes(item.id) || false;
 }
 
-function setBranchVisibility(visible) {
+function setBranchVisibility(visible, restoring = false) {
   branchesHidden = !visible;
   byId('history').classList.toggle('branches-hidden', branchesHidden);
   byId('showBranches').hidden = visible;
+  if (restoring) return;
+  savePreferences({ branchesHidden });
   (visible ? byId('refSearch') : byId('showBranches')).focus();
 }
 
@@ -113,7 +143,7 @@ function showRefMenu(item, trigger, position) {
     op('获取此分支', 'fetchRef', tracks),
     op('拉取到当前分支（合并）…', 'pullRef', tracks && hasHead),
     op('拉取到当前分支（变基）…', 'pullRefRebase', tracks && hasHead),
-    op('推送分支', 'pushRef', local && tracks),
+    op('推送分支…', 'pushRef', local),
     null,
     action('在日志中定位分支尖端', () => jumpTo(item.id)),
     action('复制名称', () => call('copyRef', { ref: item.id })),
@@ -137,7 +167,10 @@ function renderBranchTree() {
     summary.append(element('span', '', name));
     summary.title = name;
     details.append(summary);
-    summary.addEventListener('click', () => rootState.set(key, !details.open));
+    summary.addEventListener('click', () => {
+      rootState.set(key, !details.open);
+      saveDisclosure();
+    });
     return details;
   };
   const renderTree = (parent, tree, key, type, depth) => {
@@ -171,6 +204,7 @@ function changeDisclosure(open) {
     detail.open = open;
     stored.set(detail.dataset.key, open);
   }
+  saveDisclosure();
 }
 
 function refButton(label, id, item) {
@@ -281,10 +315,8 @@ async function jumpTo(value, optional = false) {
     anchorHash = target.hash;
     if (!await loadLog({ targetHash: target.hash })) return true;
   }
-  const row = byId('commits').querySelector('[data-hash="' + target.hash + '"]');
-  row?.focus({ preventScroll: true });
-  row?.scrollIntoView({ block: 'center' });
-  if (selectedHash !== target.hash) await selectCommit(target.hash);
+  revealLogRow(target.hash);
+  if (selectedHash !== target.hash || selectedCommits.size > 1) await selectCommit(target.hash);
   return true;
 }
 
@@ -292,15 +324,20 @@ function showBranchSettings(trigger) {
   openPopup([
     { label: '按前缀分组', checked: branchOptions.directories, run: () => {
       branchOptions.directories = !branchOptions.directories;
+      savePreferences({ branchOptions });
       renderRefs();
     } },
     { label: '显示标签', checked: branchOptions.tags, run: () => {
       branchOptions.tags = !branchOptions.tags;
+      savePreferences({ branchOptions });
       renderRefs();
     } },
     null,
     ...[['filter', '单击时筛选日志'], ['jump', '单击时定位分支尖端']].map(([mode, label]) => ({
-      label, checked: branchOptions.click === mode, run: () => { branchOptions.click = mode; }
+      label, checked: branchOptions.click === mode, run: () => {
+        branchOptions.click = mode;
+        savePreferences({ branchOptions });
+      }
     }))
   ], trigger);
 }
@@ -310,6 +347,7 @@ function showGraphOptions(trigger) {
     ...[['topo', '拓扑顺序'], ['date', '按提交日期排序']].map(([sort, label]) => ({
       label, checked: graphOptions.sort === sort, run: () => {
         graphOptions.sort = sort;
+        savePreferences({ graphOptions });
         return loadLog({ resetScroll: true });
       }
     })),
@@ -317,6 +355,7 @@ function showGraphOptions(trigger) {
     ...[['firstParent', '仅第一父提交'], ['noMerges', '隐藏合并提交']].map(([key, label]) => ({
       label, checked: graphOptions[key], run: () => {
         graphOptions[key] = !graphOptions[key];
+        savePreferences({ graphOptions });
         return loadLog({ resetScroll: true });
       }
     }))
@@ -329,6 +368,7 @@ function showLogSettings(trigger) {
     ...[['details', '提交详情'], ['refs', '分支和标签标记'], ['author', '作者列'], ['date', '日期列'], ['hash', '哈希列']].map(([key, label]) => ({
       label, checked: displayOptions[key], run: () => {
         displayOptions[key] = !displayOptions[key];
+        savePreferences({ displayOptions });
         renderLog();
       }
     }))
@@ -400,6 +440,7 @@ function installTools() {
         if (next) await refreshMyBranches();
         if (root === repository) {
           branchOptions.mine = next;
+          savePreferences({ branchOptions });
           renderRefs();
         }
       } catch (error) {
@@ -429,7 +470,7 @@ function installTools() {
     operation('构建 Git 提交图索引', 'index', 'index'),
     shortcut('刷新提交历史', 'refresh', () => refresh().catch(report)),
     shortcut('拣选选中的提交', 'cherry', () => operate('cherryPick', { hash: selectedHash, parentIndex: selectedParent }),
-      () => !busy && Boolean(selectedDetail)),
+      () => !busy && selectedCommits.size === 1 && Boolean(selectedDetail)),
     shortcut('日志显示选项', 'eye', showLogSettings),
     shortcut('跳转到哈希、分支或标签', 'search', () => jumpTo().catch(report))
   ];

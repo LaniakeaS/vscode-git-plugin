@@ -1,5 +1,5 @@
 const { execFile } = require('node:child_process');
-const { access } = require('node:fs/promises');
+const { access, lstat, readFile, readlink } = require('node:fs/promises');
 const path = require('node:path');
 const { promisify } = require('node:util');
 
@@ -36,7 +36,7 @@ async function readRepository(git, root) {
     git(root, ['for-each-ref',
       '--format=%(refname)%00%(objectname)%00%(*objectname)%00%(symref)%00%(upstream)%00%(upstream:track)',
       'refs/heads', 'refs/remotes', 'refs/tags']),
-    git(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all']),
+    readChanges(git, root),
     git(root, ['remote']),
     git(root, ['rev-parse', '--verify', '-q', 'HEAD']).catch(error => {
       if (error.code === 1) return '';
@@ -53,7 +53,7 @@ async function readRepository(git, root) {
       behind: Number(/behind (\d+)/.exec(track)?.[1] || 0)
     }];
   });
-  return { head: head.trim(), headHash: headHash.trim(), refs, hasRemotes: Boolean(remotes.trim()), ...parseStatus(status) };
+  return { head: head.trim(), headHash: headHash.trim(), refs, hasRemotes: Boolean(remotes.trim()), ...status };
 }
 
 async function findMyBranches(git, root, refs, email) {
@@ -77,7 +77,8 @@ async function findMyBranches(git, root, refs, email) {
   return matches;
 }
 
-function parseStatus(raw) {
+async function readChanges(git, root) {
+  const raw = await git(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
   const fields = raw.split('\0');
   const staged = [];
   const unstaged = [];
@@ -102,8 +103,21 @@ function parseStatus(raw) {
   return { staged, unstaged };
 }
 
+async function changeVersion(git, root, filename) {
+  const absolute = path.join(root, filename);
+  const entry = await lstat(absolute).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  const index = await git(root, ['ls-files', '--stage', '-z', '--', filename]);
+  if (!entry) return index + 'missing';
+  if (!entry.isFile() && !entry.isSymbolicLink()) throw new Error('只能回滚文件或符号链接。');
+  const content = entry.isSymbolicLink() ? await readlink(absolute)
+    : await git(root, ['hash-object', '--no-filters', '--', filename]);
+  return index + entry.mode + ':' + content;
+}
+
 async function readIntegration(git, root) {
-  const markers = ['rebase-merge', 'rebase-apply/rebasing', 'MERGE_HEAD'];
+  const markers = ['rebase-merge', 'rebase-apply/rebasing', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'sequencer/todo'];
   const paths = (await git(root, ['rev-parse', ...markers.flatMap(marker => ['--git-path', marker])]))
     .trimEnd().split('\n');
   const present = await Promise.all(paths.map(async filename => {
@@ -117,6 +131,16 @@ async function readIntegration(git, root) {
   }));
   if (present[0] || present[1]) return 'rebase';
   if (present[2]) return 'merge';
+  if (present[3]) return 'cherry-pick';
+  if (present[4]) return 'revert';
+  if (present[5]) {
+    const todo = await readFile(path.resolve(root, paths[5]), 'utf8').catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+      return '';
+    });
+    if (/^pick /m.test(todo)) return 'cherry-pick';
+    if (/^revert /m.test(todo)) return 'revert';
+  }
 }
 
 async function readConflictStages(git, root, filename) {
@@ -144,7 +168,7 @@ async function readLog(git, root, filters, offset = 0, limit = pageSize, range) 
   if (filters.since) args.push('--since-as-filter=' + filters.since + 'T00:00:00');
   if (filters.until) args.push('--until=' + filters.until + 'T23:59:59');
   if (range) {
-    args.push(range);
+    args.push(...(Array.isArray(range) ? range : [range]));
   } else if (filters.anchor || filters.ref) {
     if (!filters.anchor && filters.ref === 'HEAD') {
       try {
@@ -246,6 +270,62 @@ async function readBranchComparison(git, root, before, after, offset = 0) {
 
 async function readRevisionFiles(git, root, before, after) {
   return parseChangedFiles(await git(root, ['diff', '--name-status', '-z', '-M', before, after, '--']));
+}
+
+async function readFileHistory(git, root, cursor, limit = pageSize) {
+  const entries = [];
+  let next = cursor;
+  while (next && entries.length < limit) {
+    const { hash, path: filename, offset = 0 } = next;
+    if (!objectId.test(hash) || !filename || !Number.isSafeInteger(offset) || offset < 0) throw new Error('文件历史参数无效。');
+    const raw = await git(root, ['log', '--topo-order', '--no-show-signature', '--no-renames',
+      '--diff-merges=first-parent', '--name-status', '-z', '--format=%H%x00%P%x00%aN%x00%aI%x00%s',
+      '--skip=' + offset, '--max-count=' + (limit - entries.length + 1), hash, '--', filename]);
+    const fields = raw.split('\0');
+    next = undefined;
+    let skipped = offset;
+    for (let index = 0; index + 4 < fields.length;) {
+      if (entries.length === limit) {
+        next = { hash, path: filename, offset: skipped };
+        break;
+      }
+      const [revision, parents, author, date, subject] = fields.slice(index, index + 5);
+      index += 5;
+      const status = fields[index]?.startsWith('\n') ? fields[index].trim() : 'M';
+      if (fields[index]?.startsWith('\n')) index += 2;
+      const entry = { hash: revision, author, date, subject, status, path: filename };
+      entries.push(entry);
+      skipped++;
+      if (status !== 'A') continue;
+      // Follow the old name from its parent only. Earlier uses of the new name are unrelated.
+      for (const parent of parents.split(' ').filter(Boolean)) {
+        const files = await readRevisionFiles(git, root, parent, revision);
+        const rename = files.find(file => file.path === filename && file.status === 'R');
+        if (rename) {
+          Object.assign(entry, rename);
+          next = { hash: parent, path: rename.previous };
+          break;
+        }
+      }
+      break;
+    }
+  }
+  return { entries, next };
+}
+
+async function batchArguments(git, root, action, hashes) {
+  if (!Array.isArray(hashes) || hashes.length < 2 || hashes.some(hash => !objectId.test(hash)) ||
+      new Set(hashes).size !== hashes.length) throw new Error('请选择多个不同的提交。');
+  const records = await git(root, ['rev-list', '--parents', '--no-walk=unsorted', '--stdin'], {
+    input: hashes.join('\n') + '\n'
+  });
+  const parents = records.trim().split('\n').map(line => line.split(' '));
+  if (parents.length !== hashes.length || parents.some(([hash], index) => hash !== hashes[index])) {
+    throw new Error('请选择有效的提交。');
+  }
+  if (parents.some(record => record.length > 2)) throw new Error('合并提交需要单独选择父提交，请单独操作。');
+  return action === 'cherryPick' ? ['cherry-pick', '--no-edit', ...hashes.slice().reverse()]
+    : ['revert', '--no-edit', ...hashes];
 }
 
 const patchFlags = ['--binary', '--full-index', '--no-color', '--no-ext-diff', '--no-textconv',
@@ -351,6 +431,6 @@ function stagingPaths(file) {
   return file.status === 'R' && file.previous ? [file.previous, file.path] : [file.path];
 }
 
-module.exports = { createGit, readRepository, readIntegration, readConflictStages, readLog, readCommit, readComparison, readBranchComparison, readRevisionFiles,
+module.exports = { createGit, readRepository, readChanges, readIntegration, readConflictStages, readLog, readCommit, readComparison, readBranchComparison, readRevisionFiles,
   readCommitMetadata, readCommitPatch, readChangePatch, findCommitChildren, findMyBranches, readStashes, readStashFiles,
-  shelfMessage, restoreShelf, stagingPaths, pageSize, objectId };
+  shelfMessage, restoreShelf, stagingPaths, changeVersion, batchArguments, readFileHistory, pageSize, objectId };

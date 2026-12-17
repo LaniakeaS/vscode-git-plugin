@@ -2,7 +2,7 @@
   "name": "git-workbench",
   "displayName": "Git Workbench",
   "description": "在 VS Code 中联动浏览分支、提交图、文件差异和暂存区。",
-  "version": "0.5.8",
+  "version": "0.5.9",
   "publisher": "local-workbench",
   "engines": {
     "vscode": "^1.90.0"
@@ -21,6 +21,9 @@
     "virtualWorkspaces": false
   },
   "contributes": {
+    "configurationDefaults": {
+      "diffEditor.codeLens": true
+    },
     "configuration": {
       "title": "Git Workbench",
       "properties": {
@@ -76,6 +79,11 @@
     },
     "commands": [
       {
+        "command": "gitWorkbench.fileHistory",
+        "title": "查看文件提交历史",
+        "category": "Git Workbench"
+      },
+      {
         "command": "gitWorkbench.open",
         "title": "打开 Git 工作台",
         "category": "Git Workbench",
@@ -89,6 +97,12 @@
       }
     ],
     "menus": {
+      "editor/context": [
+        { "command": "gitWorkbench.fileHistory", "when": "resourceScheme == file", "group": "navigation@15" }
+      ],
+      "explorer/context": [
+        { "command": "gitWorkbench.fileHistory", "when": "resourceScheme == file && !explorerResourceIsFolder", "group": "navigation@15" }
+      ],
       "scm/title": [
         {
           "command": "gitWorkbench.open",

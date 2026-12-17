@@ -3,12 +3,17 @@ const path = require('node:path');
 const { constants: fsFlags } = require('node:fs');
 const fs = require('node:fs/promises');
 const { randomBytes } = require('node:crypto');
-const { createGit, readRepository, readIntegration, readConflictStages, readLog, readCommit, readComparison, readBranchComparison, readRevisionFiles,
+const { readInlineDiff, selectedPatch, UnsupportedDiff } = require('./partial');
+const { registerNativeDiff } = require('./nativeDiff');
+const { readRebasePlan, runInteractiveRebase, rebaseEditor } = require('./rebase');
+const { resolvePush, readOutgoing } = require('./push');
+const { createGit, readRepository, readChanges, readIntegration, readConflictStages, readLog, readCommit, readComparison, readBranchComparison, readRevisionFiles,
   readCommitMetadata, readCommitPatch, readChangePatch, findCommitChildren, findMyBranches, readStashes, readStashFiles, shelfMessage, restoreShelf,
-  stagingPaths, objectId } = require('./git');
+  stagingPaths, changeVersion, batchArguments, readFileHistory, objectId } = require('./git');
 
 const scheme = 'git-workbench-revision';
 const title = 'Git Workbench';
+const cancelled = { cancelled: true };
 
 function activate(context) {
   let panel;
@@ -20,7 +25,10 @@ function activate(context) {
   const operationRoots = new Set();
   const surfaceEvents = new vscode.EventEmitter();
   context.subscriptions.push(surfaceEvents);
-  const sessionState = { consoleEntries, operationRoots, surfaceEvents };
+  const sessionState = {
+    consoleEntries, operationRoots, surfaceEvents, states: new Map(), changedFiles: new Set(), preferences: context.workspaceState
+  };
+  sessionState.openNativeDiff = registerNativeDiff(context, sessionState);
   const mediaUri = vscode.Uri.joinPath(context.extensionUri, 'media');
 
   async function loadGitApi() {
@@ -55,6 +63,43 @@ function activate(context) {
   );
   const output = vscode.window.createOutputChannel(title);
   const git = (...args) => createGit(gitApi?.git.path)(...args);
+  const changePanels = new Map();
+  sessionState.openChange = (root, file, staged, diff) => {
+    const key = JSON.stringify([root, file.path, diff.left, diff.right]);
+    const existing = changePanels.get(key);
+    if (existing) {
+      existing.reveal(existing.viewColumn);
+      existing.webview.postMessage({ event: 'changed', roots: [root] });
+      return;
+    }
+    const change = vscode.window.createWebviewPanel('gitWorkbench.changeDiff', '改动 · ' + path.basename(file.path),
+      vscode.ViewColumn.Active, { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [mediaUri] });
+    changePanels.set(key, change);
+    change.onDidDispose(() => changePanels.delete(key));
+    createSession(change, context.extensionUri, git, gitApi, output, sessionState, { root, path: file.path, staged, diff }, 'change');
+  };
+
+  context.subscriptions.push(vscode.commands.registerCommand('gitWorkbench.fileHistory', async resource => {
+    const uri = resource || vscode.window.activeTextEditor?.document.uri;
+    if (uri?.scheme !== 'file') throw new Error('请选择仓库中的文件。');
+    await loadGitApi();
+    const root = gitApi?.getRepository(uri)?.rootUri.fsPath ||
+      (await git(path.dirname(uri.fsPath), ['rev-parse', '--show-toplevel'])).replace(/\r?\n$/, '');
+    const filename = path.relative(root, uri.fsPath).split(path.sep).join('/');
+    await sessionState.openHistory(root, filename);
+  }));
+
+  sessionState.openHistory = async (root, filename, hash) => {
+    if (!hash) {
+      const changes = await readChanges(git, root);
+      filename = changes.staged.find(file => file.path === filename && file.status === 'R')?.previous || filename;
+      hash = (await git(root, ['rev-parse', '--verify', 'HEAD'])).trim();
+    }
+    const cursor = { path: filename, hash };
+    const history = vscode.window.createWebviewPanel('gitWorkbench.fileHistory', '文件历史 · ' + path.basename(filename),
+      vscode.ViewColumn.Active, { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [mediaUri] });
+    createSession(history, context.extensionUri, git, gitApi, output, sessionState, { root, cursor }, 'file');
+  };
 
   context.subscriptions.push(output, vscode.workspace.registerTextDocumentContentProvider(scheme, {
     async provideTextDocumentContent(uri) {
@@ -122,30 +167,46 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
   const { webview } = panel;
   const { consoleEntries, operationRoots, surfaceEvents } = shared;
   const repositories = new Map();
+  if (mode === 'file' || mode === 'change') repositories.set(initialView.root, undefined);
   const subscriptions = [];
   const repoListeners = new Map();
   const ownBranches = new Map();
   const dirty = new Set();
   const integrationActions = new Set(['merge', 'rebase', 'checkoutRebase', 'updateRef', 'pullRef', 'pullRefRebase',
-    'pull', 'conflictContinue', 'conflictSkip', 'conflictAbort']);
+    'pull', 'cherryPick', 'revert', 'interactiveRebase', 'conflictContinue', 'conflictSkip', 'conflictAbort']);
   let changedTimer;
   let view = initialView || 'history';
   let ready = false;
+  let pendingPush;
 
-  function notifyChange(root) {
-    if (root) dirty.add(root);
+  function notifyChange(root, filesOnly = false) {
+    if (mode === 'file' || (mode === 'change' && (!panel.visible || (root && root !== view.root)))) return;
+    if (mode === 'change') {
+      dirty.add(view.root);
+    } else if (root) {
+      if (filesOnly) shared.changedFiles.add(root);
+      else shared.states.delete(root);
+      dirty.add(root);
+    } else {
+      shared.states.clear();
+      shared.changedFiles.clear();
+      dirty.clear();
+      dirty.add(null);
+    }
     clearTimeout(changedTimer);
     changedTimer = setTimeout(() => {
-      webview.postMessage({ event: 'changed', roots: [...dirty] });
+      webview.postMessage({ event: 'changed', roots: dirty.has(null) ? [] : [...dirty] });
       dirty.clear();
     }, 300);
   }
 
   function setupRepository(repo) {
     const root = repo.rootUri.fsPath;
+    if (mode === 'change' && root !== view.root) return;
     repoListeners.set(root, repo.state.onDidChange(() => notifyChange(root)));
   }
 
+  if (mode === 'change') subscriptions.push(panel.onDidChangeViewState(() => notifyChange(view.root)));
   for (const repo of gitApi?.repositories ?? []) setupRepository(repo);
   if (gitApi) {
     subscriptions.push(
@@ -161,8 +222,8 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
   subscriptions.push(
     vscode.workspace.onDidChangeWorkspaceFolders(() => notifyChange()),
     surfaceEvents.event(event => {
-      if (event.event === 'changed') notifyChange(event.root);
-      else webview.postMessage(event);
+      if (event.event === 'changed') notifyChange(event.root, event.filesOnly);
+      else if (event.event !== 'preferences' || event.origin !== mode) webview.postMessage(event);
     })
   );
 
@@ -191,18 +252,65 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
     };
   }
 
-  async function request(message) {
+  async function request(message, nativeDiff) {
     if (message.type === 'ready') {
       ready = true;
-      return view;
+      return { view, preferences: shared.preferences.get('preferences', {}) };
+    }
+    if (message.type === 'preferences') {
+      const preferences = { ...shared.preferences.get('preferences', {}), ...message.data };
+      await shared.preferences.update('preferences', preferences);
+      surfaceEvents.fire({ event: 'preferences', data: message.data, origin: mode });
+      return;
     }
     if (message.type === 'scan') return scan();
     if (message.type === 'openDock') return vscode.commands.executeCommand('gitWorkbench.openBottom', message.data?.view);
     if (!repositories.has(message.root)) throw new Error('此仓库已关闭。请刷新工作台。');
     const { root, data = {} } = message;
+    if (mode === 'change' && message.type === 'refreshDiff') {
+      if (operationRoots.has(root)) return;
+      const previous = view.diff;
+      if (previous && !data.force && await diffIsCurrent(root, previous)) return;
+      const state = await readRepository(git, root);
+      const next = await loadInlineDiff(root, state, view.path, view.staged);
+      if (view.diff !== previous || operationRoots.has(root)) return;
+      view.diff = next;
+      return { diff: next };
+    }
+    if (message.type === 'openHistory') {
+      if (data.hash) {
+        const detail = await readCommit(git, root, requireHash(data.hash), data.parentIndex);
+        const file = detail.files.find(item => item.path === data.path);
+        if (!file) throw new Error('此文件不在提交中。');
+        return shared.openHistory(root, file.path, detail.hash);
+      }
+      return shared.openHistory(root, (await findChangeFile(root, data)).path);
+    }
+    if (message.type === 'fileHistory') return readFileHistory(git, root, data);
+    if (message.type === 'fileHistoryDiff') {
+      const hash = requireHash(data.hash);
+      const metadata = await readCommitMetadata(git, root, hash);
+      const index = await chooseParent(metadata, '查看文件差异');
+      if (index === undefined) return;
+      const detail = await readCommit(git, root, hash, index);
+      const file = detail.files.find(item => item.path === data.path);
+      if (!file) return void vscode.window.showInformationMessage('相对该父提交，文件内容相同。');
+      return openDiff(root, file, detail.parent, hash, { viewColumn: vscode.ViewColumn.Beside, preview: true });
+    }
     if (message.type === 'status') {
-      const [state, integration] = await Promise.all([readRepository(git, root), readIntegration(git, root)]);
-      return { ...state, integration };
+      const previous = shared.states.get(root);
+      const filesOnly = shared.changedFiles.delete(root) && previous && !data.force;
+      if (filesOnly || data.force || !previous) {
+        const snapshot = filesOnly
+          ? Promise.all([previous, readChanges(git, root)]).then(([state, changes]) => ({ ...state, ...changes }))
+          : Promise.all([readRepository(git, root), readIntegration(git, root)])
+            .then(([state, integration]) => ({ ...state, integration }));
+        shared.states.set(root, snapshot);
+        snapshot.catch(() => {
+          if (shared.states.get(root) === snapshot) shared.states.delete(root);
+        });
+      }
+      return shared.states.get(root);
     }
     if (message.type === 'openConflict') {
       const stages = await conflictStages(root, data.path);
@@ -238,6 +346,12 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
       return compareWorking(root, revision, data.hash ? revision.slice(0, 8) : revision.replace(/^refs\/(heads|remotes|tags)\//, ''));
     }
     if (message.type === 'commitMenu') return commitEligibility(root, requireHash(data.hash));
+    if (message.type === 'rebasePlan') return readRebasePlan(git, root, data.hash);
+    if (message.type === 'pushLog') {
+      if (!pendingPush || pendingPush.root !== root || data.token !== pendingPush.token ||
+          !Number.isSafeInteger(data.offset) || data.offset < 1) throw new Error('请重新打开推送预览。');
+      return readOutgoing(git, root, pendingPush.target, data.offset);
+    }
     if (message.type === 'commitRelative') return chooseCommitRelative(root, requireHash(data.hash), data.child);
     if (message.type === 'exportPatch') {
       const hash = requireHash(data.hash);
@@ -263,7 +377,7 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
     }
     if (message.type === 'myBranches') {
       const [{ refs }, email] = await Promise.all([
-        readRepository(git, root),
+        shared.states.get(root) || readRepository(git, root),
         git(root, ['config', '--get', 'user.email']).catch(error => {
           if (error.code === 1) return '';
           throw error;
@@ -292,7 +406,7 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
       });
       if (!input?.trim()) return;
       const value = input.trim();
-      const { refs } = await readRepository(git, root);
+      const { refs } = await (shared.states.get(root) || readRepository(git, root));
       const matches = refs.filter(item => item.name === value || item.id === value);
       let revision = value;
       if (matches.length > 1) {
@@ -312,12 +426,25 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
         throw new Error('找不到唯一匹配的提交：' + value);
       }
     }
+    if (message.type === 'reachable') {
+      const hash = requireHash(data.hash);
+      if (data.ref && data.ref !== 'HEAD' && !objectId.test(data.ref) && !/^refs\/(heads|remotes|tags)\/.+$/.test(data.ref)) {
+        throw new Error('分支或标签无效。');
+      }
+      if (!data.ref && (await git(root, ['for-each-ref', '--count=1', '--contains=' + hash,
+        '--format=%(refname)', 'refs/heads', 'refs/remotes', 'refs/tags'])).trim()) return true;
+      return git(root, ['merge-base', '--is-ancestor', hash, data.ref || 'HEAD']).then(() => true, error => {
+        if (error.code === 1 || error.code === 128) return false;
+        throw error;
+      });
+    }
     if (message.type === 'log') {
       const { ref, anchor, offset, currentBranchHead } = data;
       if (ref && ref !== 'HEAD' && !/^refs\/(heads|remotes|tags)\/.+$/.test(ref)) throw new Error('分支或标签无效。');
       if (anchor && !objectId.test(anchor)) throw new Error('提交哈希无效。');
       if (currentBranchHead && !objectId.test(currentBranchHead)) throw new Error('当前分支的提交哈希无效。');
-      return readLog(git, root, data, Math.max(0, Number(offset) || 0));
+      const limit = Number.isSafeInteger(data.limit) && data.limit > 0 ? Math.min(2500, data.limit) : undefined;
+      return readLog(git, root, data, Math.max(0, Number(offset) || 0), limit);
     }
     if (message.type === 'detail' || (message.type === 'diff' && data.hash)) {
       if (!objectId.test(data.hash)) throw new Error('提交哈希无效。');
@@ -330,6 +457,11 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
     if (['diff', 'compareChangeVersions', 'exportChangePatch', 'copyChangePatch',
       'openChangeFile', 'changeFileTimeline', 'copyChangePath'].includes(message.type)) {
       const state = await readRepository(git, root);
+      if (mode === 'change' && message.type === 'diff') {
+        data.path = view.path;
+        data.staged = state.staged.some(file => file.path === view.path) &&
+          (view.staged || !state.unstaged.some(file => file.path === view.path));
+      }
       const file = findChangeFileInState(state, data);
       if (message.type === 'copyChangePath') return vscode.env.clipboard.writeText(file.path);
       if (message.type === 'exportChangePatch' || message.type === 'copyChangePatch') {
@@ -348,6 +480,21 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
         await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(path.join(root, file.path)));
         if (message.type === 'changeFileTimeline') return vscode.commands.executeCommand('timeline.focus');
         return;
+      }
+      if (message.type === 'diff' && !data.newWindow && ['?', 'A', 'M', 'D', 'R'].includes(file.status)) {
+        if (data.lines) requireSavedFile(path.join(root, file.path));
+        const diff = await loadInlineDiff(root, state, file.path, data.staged);
+        if (diff && data.lines) return shared.openChange(root, file, data.staged, diff);
+        if (diff) {
+          const reload = async previous => {
+            if (previous && await diffIsCurrent(root, previous)) return previous;
+            return loadInlineDiff(root, await readRepository(git, root), file.path, data.staged);
+          };
+          const toggle = (snapshot, ids, checked) => request({
+            type: 'operation', root, data: { action: checked ? 'unstageLines' : 'stageLines', ids, token: snapshot.token }
+          }, snapshot);
+          return shared.openNativeDiff({ root, file, staged: data.staged, diff, repo: repositories.get(root), reload, toggle });
+        }
       }
       if (message.type === 'compareChangeVersions') {
         const staged = state.staged.find(item => item.path === file.path);
@@ -378,23 +525,53 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
       const watchConflicts = integrationActions.has(data.action);
       const existing = watchConflicts ? await git(root, ['ls-files', '--unmerged', '-z']) : '';
       try {
-        return await operate(root, data);
+        const result = await operate(root, data, nativeDiff);
+        // Autostash restoration can leave conflicts even when Git exits successfully.
+        if (watchConflicts && !result?.cancelled && await git(root, ['ls-files', '--unmerged', '-z'])) {
+          return { conflicts: true };
+        }
+        return result;
       } catch (error) {
         logConsole(root, 'error', [error.stdout, error.stderr || error.message].filter(Boolean).join('\n'));
         if (watchConflicts && (!existing || data.action === 'conflictSkip' || data.action === 'conflictAbort')) {
           const conflicts = await git(root, ['ls-files', '--unmerged', '-z']).catch(() => '');
           if (conflicts && conflicts !== existing) return { conflicts: true };
+          if (['cherryPick', 'revert'].includes(data.action) && await readIntegration(git, root)) {
+            return { stopped: true, warning: '操作已暂停，可在冲突处理页继续、跳过或中止。\n' + (error.stderr || error.message) };
+          }
         }
         throw error;
       }
     } finally {
       operationRoots.delete(root);
-      surfaceEvents.fire({ event: 'changed', root });
+      const filesOnly = ['stage', 'unstage', 'stageEmpty', 'stageLines', 'unstageLines', 'rollbackLines',
+        'rollbackChange', 'deleteChange', 'ignoreChange'].includes(data.action);
+      surfaceEvents.fire({ event: 'changed', root, filesOnly });
     }
   }
 
+  async function loadInlineDiff(root, state, filename, staged) {
+    try {
+      const diff = await readInlineDiff(git, root, state, filename, staged);
+      if (diff) return { ...diff, headHash: state.headHash, token: randomBytes(12).toString('hex') };
+    } catch (error) {
+      if (!(error instanceof UnsupportedDiff) && error.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw error;
+    }
+  }
+
+  async function diffIsCurrent(root, diff) {
+    const [version, head] = await Promise.all([
+      changeVersion(git, root, diff.path),
+      git(root, ['rev-parse', '--verify', '-q', 'HEAD']).catch(error => {
+        if (error.code === 1) return '';
+        throw error;
+      })
+    ]);
+    return diff.version === version && diff.headHash === head.trim();
+  }
+
   async function findChangeFile(root, data) {
-    return findChangeFileInState(await readRepository(git, root), data);
+    return findChangeFileInState(await readChanges(git, root), data);
   }
 
   function findChangeFileInState(state, data) {
@@ -433,7 +610,7 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
         ? (integration ? '接受我的版本' : '接受当前侧')
         : (integration ? '接受对方版本' : '接受传入侧');
       const target = paths.length === 1 ? '「' + paths[0] + '」' : paths.length + ' 个文件';
-      if (!await confirm(label + '并覆盖' + target + '的当前结果？', label)) return;
+      if (!await confirm(label + '并覆盖' + target + '的当前结果？', label)) return cancelled;
       if (integration !== await readIntegration(git, root)) {
         throw new Error('确认期间冲突状态已变化，请刷新工作台。');
       }
@@ -458,19 +635,20 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
       return;
     }
 
-    if (!integration) throw new Error('没有正在进行的合并或变基。');
+    if (!integration || data.integration !== integration) throw new Error('Git 操作已变化，请刷新工作台。');
     const abort = data.action === 'conflictAbort';
     const skip = data.action === 'conflictSkip';
-    const label = integration === 'rebase' ? '变基' : '合并';
-    if (skip && integration !== 'rebase') throw new Error('只有变基可以跳过当前提交。');
+    const label = { rebase: '变基', merge: '合并', 'cherry-pick': '拣选', revert: '还原' }[integration];
+    if (skip && integration === 'merge') throw new Error('合并时不能跳过提交。');
     if (abort || skip) {
       const choice = abort ? '中止' + label : '跳过当前提交';
-      if (!await confirm(choice + '？', choice)) return;
+      if (!await confirm(choice + '？', choice)) return cancelled;
       if (integration !== await readIntegration(git, root)) throw new Error('确认期间 Git 操作已变化，请刷新工作台。');
     } else if ((await git(root, ['ls-files', '--unmerged', '-z'])).length) {
       throw new Error('请先解决所有冲突。');
     }
-    return runGit([integration, abort ? '--abort' : skip ? '--skip' : '--continue'], { env: { GIT_EDITOR: 'true' } });
+    return runGit([integration, abort ? '--abort' : skip ? '--skip' : '--continue'],
+      { env: { GIT_EDITOR: integration === 'rebase' ? rebaseEditor : 'true' } });
   }
 
   async function remoteRef(root, id) {
@@ -553,6 +731,7 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
     const rewrite = !ongoing && Boolean(branch) && hash === head && !published;
     return {
       head, branch: branch?.name, cherryPick: Boolean(head) && !ongoing && !inHistory,
+      interactiveRebase: Boolean(branch) && inHistory && !ongoing,
       revert: Boolean(head) && !ongoing, reset: Boolean(branch) && !ongoing && head !== hash,
       undo: rewrite && !state.staged.length && state.unstaged.every(file => file.status === '?'),
       reword: rewrite
@@ -587,6 +766,7 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
 
     await runGit(['fetch', '--no-tags', '--', remote, 'refs/heads/' + name]);
     const incoming = await resolveCommit(root, 'FETCH_HEAD');
+    let diverged = false;
     for (const worktree of linked) {
       if ((await git(worktree, ['rev-parse', '--symbolic-full-name', 'HEAD'])).trim() !== ref.id) {
         throw new Error('工作树中的分支已切换，请重新更新。');
@@ -594,6 +774,7 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
       const [ahead, behind] = (await git(worktree, ['rev-list', '--left-right', '--count', 'HEAD...' + incoming])).trim()
         .split(/\s+/).map(Number);
       if (ahead && behind) {
+        diverged = true;
         vscode.window.showWarningMessage(ref.name + ' 在关联工作树中已分叉，请在该工作树中更新。', '打开工作树')
           .then(choice => { if (choice) return vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(worktree), true); })
           .then(undefined, error => vscode.window.showErrorMessage(error.message));
@@ -601,6 +782,7 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
       }
       await runGit(['merge', '--ff-only', '--no-autostash', '--', incoming], undefined, worktree);
     }
+    if (diverged) return { warning: '关联工作树中的分支已分叉，未完成更新。' };
   }
 
   async function operateBranch(root, data, runGit) {
@@ -608,7 +790,7 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
     const { head, refs, ref } = await selectedRef(root, data.ref);
     const current = ref.type === 'heads' && ref.name === head;
     if (data.action === 'switch') {
-      if (current) return;
+      if (current) return { warning: '已在当前分支，无需操作。' };
       if (ref.type === 'heads') return run('switch', '--no-guess', '--', ref.name);
       if (ref.type === 'tags') return run('switch', '--detach', '--', ref.id);
       const tracking = refs.find(item => item.type === 'heads' && item.upstream === ref.id);
@@ -617,30 +799,30 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
     if (data.action === 'rename' && ref.type === 'heads') {
       const name = await vscode.window.showInputBox({ title: '重命名本地分支', value: ref.name });
       if (name && name !== ref.name) return run('branch', '-m', '--', ref.name, name);
-      return;
+      return cancelled;
     }
     if (data.action === 'delete') {
       if (current) throw new Error('请先切换到其他分支。');
-      if (!await confirm('删除 ' + ref.name + '？' + (ref.type === 'remotes' ? ' 此操作会删除远程仓库上的分支。' : ''), '删除')) return;
+      if (!await confirm('删除 ' + ref.name + '？' + (ref.type === 'remotes' ? ' 此操作会删除远程仓库上的分支。' : ''), '删除')) return cancelled;
       if (ref.type === 'heads') return run('branch', '-d', '--', ref.name);
       if (ref.type === 'tags') return run('tag', '-d', '--', ref.name);
       const [remote, name] = await remoteRef(root, ref.id);
       return run('push', '--delete', '--', remote, name);
     }
     if (data.action === 'merge' || data.action === 'rebase') {
-      if (current) return;
+      if (current) return { warning: '已在当前分支，无需操作。' };
       const merge = data.action === 'merge';
       const label = merge ? '合并' : '变基';
       const message = merge ? '将 ' + ref.name + ' 合并到当前分支？' : '将当前分支变基到 ' + ref.name + '？';
       if (await confirm(message, label)) return merge
         ? run('merge', '--no-edit', '--autostash', '--', ref.id) : run('rebase', '--autostash', '--', ref.id);
-      return;
+      return cancelled;
     }
     if (data.action === 'checkoutRebase' && ref.type === 'heads' && !current && head !== 'HEAD') {
       if (await confirm('切换到 ' + ref.name + ' 并变基到 ' + head + '？', '切换并变基')) {
         return run('rebase', '--autostash', '--', 'refs/heads/' + head, ref.name);
       }
-      return;
+      return cancelled;
     }
     if (data.action === 'worktree') {
       const [folder] = await vscode.window.showOpenDialog({
@@ -649,7 +831,7 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
       if (folder) return ref.type === 'heads'
         ? run('worktree', 'add', '--', folder.fsPath, ref.name)
         : run('worktree', 'add', '--detach', '--', folder.fsPath, ref.id);
-      return;
+      return cancelled;
     }
     if (data.action === 'updateRef') {
       if (ref.type !== 'heads' || !ref.upstream?.startsWith('refs/remotes/')) {
@@ -657,18 +839,27 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
       }
       return updateBranch(root, ref, current, runGit);
     }
-    if (data.action === 'fetchRef' || data.action === 'pullRef' || data.action === 'pullRefRebase' || data.action === 'pushRef') {
-      if (data.action === 'pushRef' && ref.type !== 'heads') throw new Error('请选择本地分支。');
+    if (data.action === 'fetchRef' || data.action === 'pullRef' || data.action === 'pullRefRebase') {
       const [remote, name] = await remoteRef(root, ref.type === 'remotes' ? ref.id : ref.upstream);
       if (data.action === 'fetchRef') return run('fetch', '--', remote, name);
-      if (data.action === 'pushRef') return run('push', '--', remote, ref.id + ':refs/heads/' + name);
       if (await confirm('将 ' + remote + '/' + name + ' 拉取到当前分支？', '拉取')) {
         const strategy = data.action === 'pullRefRebase' ? ['--rebase'] : ['--no-rebase', '--no-edit'];
         return run('pull', ...strategy, '--autostash', '--', remote, name);
       }
-      return;
+      return cancelled;
     }
     throw new Error('这个操作不适用于所选引用。');
+  }
+
+  async function previewPush(root, ref) {
+    pendingPush = undefined;
+    const target = await resolvePush(git, root, ref, remotes => vscode.window.showQuickPick(remotes, { title: '选择推送远程' }));
+    if (!target) return cancelled;
+    const outgoing = await readOutgoing(git, root, target);
+    const token = randomBytes(16).toString('hex');
+    const { branch, remote, destination, hash, setup, before } = target;
+    pendingPush = { token, root, ref, target, allowed: !outgoing.diverged && (outgoing.commits.length || !before || setup) };
+    return { pushPreview: { token, branch, remote, destination, hash, setup, before, ...outgoing } };
   }
 
   async function lookupStash(root, hash) {
@@ -686,7 +877,7 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
       const name = (await vscode.window.showInputBox({
         title: label, prompt: '输入快照名称', value: shelf ? '搁置改动' : '工作区快照'
       }))?.trim();
-      if (!name) return;
+      if (!name) return cancelled;
       const state = await readRepository(git, root);
       if (single) {
         const file = findChangeFileInState(state, data);
@@ -724,19 +915,57 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
       stash = await lookupStash(root, data.hash);
       return runGit(['stash', 'drop', stash.selector]);
     }
+    return cancelled;
   }
 
-  async function operate(root, data) {
+  async function operate(root, data, nativeDiff) {
     const runGit = (args, options, targetRoot = root) => {
       logConsole(root, 'command', (targetRoot === root ? '$ git ' : targetRoot + ' · $ git ') +
         args.map(arg => /\s|["']/.test(arg) ? JSON.stringify(arg) : arg).join(' '));
       return git(targetRoot, args, { ...options, onOutput: (stdout, stderr) => logConsole(root, 'output', [stdout, stderr].filter(Boolean).join('\n')) });
     };
     const run = (...args) => runGit(args);
+    if (data.action === 'interactiveRebase') {
+      const warning = data.published ? '所选提交已存在于远程跟踪分支，重写后可能无法正常推送。' : '';
+      const dropped = data.entries.filter(entry => entry.action === 'drop').length;
+      const summary = '将改写 ' + data.branch.slice('refs/heads/'.length) + ' 上的历史，共 ' + data.entries.length +
+        ' 条提交' + (dropped ? '，丢弃 ' + dropped + ' 条' : '') + '。';
+      if (!await confirm(summary + warning + '确认开始交互式变基？', '开始变基')) return cancelled;
+      return runInteractiveRebase(git, root, data, runGit);
+    }
     if (['acceptLocal', 'acceptIncoming', 'markResolved', 'conflictContinue', 'conflictSkip', 'conflictAbort'].includes(data.action)) {
       return operateConflict(root, data, runGit);
     }
     if (['shelve', 'stash', 'stashChange', 'applyStash', 'dropStash'].includes(data.action)) return operateStash(root, data, runGit);
+    if ((nativeDiff || mode === 'change') && ['stageLines', 'unstageLines', 'rollbackLines'].includes(data.action)) {
+      const rollback = data.action === 'rollbackLines';
+      const diff = nativeDiff || view.diff;
+      if (!diff || data.token !== diff.token) throw new Error('文件已变化，请重新勾选。');
+      const filename = path.join(root, diff.path);
+      requireSavedFile(filename);
+      const included = new Set(diff.included);
+      const ids = data.ids.filter(id => included.has(id) === (data.action === 'unstageLines'));
+      if (!ids.length) throw new Error('所选改动已变化，请刷新后重试。');
+      if (rollback) {
+        if (!diff.canRollback) throw new Error('此版本不能回滚。');
+        if (!await confirm('回滚「' + diff.path + '」中选中的 ' + ids.length + ' 行未暂存改动？', '回滚')) return cancelled;
+      }
+      if (!await diffIsCurrent(root, diff)) throw new Error('文件或暂存内容已变化，请重新勾选。');
+      const input = selectedPatch(diff, ids, data.action !== 'stageLines', rollback ? undefined : included);
+      requireSavedFile(filename);
+      await runGit(['apply', '--whitespace=nowarn', ...(rollback ? [] : ['--cached']), '-'], { input });
+      if (rollback) {
+        view.diff = undefined;
+        return { reload: true };
+      }
+      for (const id of ids) {
+        if (data.action === 'stageLines') included.add(id);
+        else included.delete(id);
+      }
+      diff.included = [...included];
+      diff.version = await changeVersion(git, root, diff.path);
+      return { included: diff.included };
+    }
     if (data.action === 'ignoreChange') {
       const file = await findChangeFile(root, { path: data.path });
       if (file.status !== '?') throw new Error('只有未跟踪的文件可以添加到 .gitignore。');
@@ -756,7 +985,7 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
       const entry = await fs.lstat(filename);
       if (!entry.isFile() && !entry.isSymbolicLink()) throw new Error('只能删除文件或符号链接。');
       requireSavedFile(filename);
-      if (!await confirm('将「' + file.path + '」移到废纸篓？已暂存的内容会保留。', '移到废纸篓')) return;
+      if (!await confirm('将「' + file.path + '」移到废纸篓？已暂存的内容会保留。', '移到废纸篓')) return cancelled;
       const current = await findChangeFile(root, data);
       const currentEntry = await fs.lstat(filename);
       if (file.status !== current.status || entry.dev !== currentEntry.dev || entry.ino !== currentEntry.ino ||
@@ -772,16 +1001,18 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
       const selection = { path: data.path };
       const file = await findChangeFile(root, selection);
       if (!['M', 'D', 'T'].includes(file.status)) throw new Error('此文件不能回滚未暂存改动。');
-      if (!await confirm('回滚「' + file.path + '」的未暂存改动？已暂存的内容会保留。', '回滚')) return;
+      requireSavedFile(path.join(root, file.path));
+      const version = await changeVersion(git, root, file.path);
+      if (!await confirm('回滚「' + file.path + '」的未暂存改动？已暂存的内容会保留。', '回滚')) return cancelled;
       const current = await findChangeFile(root, selection);
-      if (current.status !== file.status) {
-        throw new Error('确认期间文件状态已变更。请刷新后重试。');
+      if (current.status !== file.status || version !== await changeVersion(git, root, current.path)) {
+        throw new Error('确认期间文件或暂存内容已变更，已停止回滚。请刷新后重试。');
       }
       requireSavedFile(path.join(root, current.path));
       return run('restore', '--worktree', '--', current.path);
     }
     if (data.action === 'stage' || data.action === 'unstage') {
-      const state = await readRepository(git, root);
+      const state = await readChanges(git, root);
       const stage = data.action === 'stage';
       const files = stage ? state.unstaged : state.staged;
       const selected = Array.isArray(data.paths) ? files.filter(file => data.paths.includes(file.path))
@@ -793,18 +1024,35 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
     if (data.action === 'commit') {
       if (await readIntegration(git, root)) throw new Error('请在冲突处理页继续或中止当前操作。');
       if (typeof data.message !== 'string' || !data.message.trim()) throw new Error('请输入提交说明。');
-      if (data.amend && !await confirm('修正上一条提交？提交哈希会改变。', '修正提交')) return { cancelled: true };
+      if (data.amend && !await confirm('修正上一条提交？提交哈希会改变。', '修正提交')) return cancelled;
       await run('commit', ...(data.amend ? ['--amend'] : []), '-m', data.message.trim());
       if (!data.push) return { committed: true };
       try {
-        await operate(root, { action: 'push' });
-        return { committed: true };
+        const push = await previewPush(root);
+        if (push.cancelled) return { committed: true, warning: '提交成功，已取消推送。' };
+        return { committed: true, ...push };
       } catch (error) {
         return { committed: true, pushError: error.stderr?.toString().trim() || error.message };
       }
     }
+    if (data.action === 'push' || data.action === 'pushRef') {
+      if (!data.token) return previewPush(root, data.action === 'pushRef' ? data.ref : undefined);
+      const preview = pendingPush;
+      pendingPush = undefined;
+      if (!preview?.allowed || preview.token !== data.token || preview.root !== root) throw new Error('请重新打开推送预览。');
+      const target = await resolvePush(git, root, preview.ref, () => preview.target.remote);
+      if (JSON.stringify(target) !== JSON.stringify(preview.target)) throw new Error('分支或推送目标已变化，请重新预览。');
+      const { remote, source, destination, setup } = target;
+      const refspec = source + ':refs/heads/' + destination;
+      const repo = repositories.get(root);
+      if (!repo) return run('push', ...(setup ? ['--set-upstream'] : []), '--', remote, refspec);
+      logConsole(root, 'command', 'VS Code Git · 推送 ' + refspec + ' → ' + remote);
+      await repo.push(remote, refspec, setup);
+      logConsole(root, 'output', '操作完成');
+      return;
+    }
     if (['switch', 'merge', 'rebase', 'checkoutRebase', 'rename', 'delete', 'worktree', 'fetchRef', 'pullRef',
-      'pullRefRebase', 'pushRef', 'updateRef'].includes(data.action)) return operateBranch(root, data, runGit);
+      'pullRefRebase', 'updateRef'].includes(data.action)) return operateBranch(root, data, runGit);
     if (data.action === 'index') return run('commit-graph', 'write', '--reachable');
     if (data.action === 'fetchAll') return run('fetch', '--all');
     if (data.action === 'branch' || data.action === 'branchFromCommit') {
@@ -813,12 +1061,12 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
       const name = await vscode.window.showInputBox({
         title: fromCommit ? '从 ' + data.hash.slice(0, 8) + ' 新建分支' : '创建并切换分支', prompt: '输入新分支名'
       });
-      if (!name) return;
+      if (!name) return cancelled;
       if (data.hash && !objectId.test(data.hash)) throw new Error('提交哈希无效。');
       const from = data.ref && data.ref !== 'HEAD' ? (await selectedRef(root, data.ref)).ref.id : data.hash;
       if (fromCommit) {
         const mode = await vscode.window.showQuickPick(['创建分支', '创建并切换分支'], { title: name + ' · ' + data.hash.slice(0, 8) });
-        if (!mode) return;
+        if (!mode) return cancelled;
         if (mode === '创建分支') return run('branch', '--', name, from);
       }
       return run('switch', '-c', name, '--', ...(from ? [from] : []));
@@ -830,12 +1078,12 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
         if (await confirm('检出 ' + short + '？这会进入分离 HEAD 状态。', '检出')) {
           return run('switch', '--detach', '--', hash);
         }
-        return;
+        return cancelled;
       }
       if (data.action === 'tagCommit') {
         const name = (await vscode.window.showInputBox({ title: '在 ' + short + ' 创建标签', prompt: '输入标签名' }))?.trim();
         if (name) return run('tag', '--', name, hash);
-        return;
+        return cancelled;
       }
       const initial = await commitEligibility(root, hash);
       if (!initial[data.action]) throw new Error('当前仓库状态不允许对此提交执行该操作。');
@@ -843,12 +1091,19 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
       let args, label, description;
       if (data.action === 'cherryPick' || data.action === 'revert') {
         label = data.action === 'cherryPick' ? '拣选提交' : '还原提交';
-        const index = await chooseParent(detail, label, data.parentIndex);
-        if (index === undefined) return;
-        const merge = detail.parents.length > 1;
-        const parent = merge ? ['-m', String(index + 1)] : [];
-        args = [data.action === 'cherryPick' ? 'cherry-pick' : 'revert', '--no-edit', ...parent, hash];
-        description = merge ? ' · 父提交 ' + (index + 1) + '（' + detail.parents[index].slice(0, 8) + '）' : '';
+        if (data.hashes) {
+          args = await batchArguments(git, root, data.action, data.hashes);
+          if (hash !== data.hashes[0]) throw new Error('所选提交已变化。');
+          description = ' 等 ' + data.hashes.length + ' 个提交，按' +
+            (data.action === 'cherryPick' ? '从旧到新' : '从新到旧') + '的顺序执行';
+        } else {
+          const index = await chooseParent(detail, label, data.parentIndex);
+          if (index === undefined) return cancelled;
+          const merge = detail.parents.length > 1;
+          const parent = merge ? ['-m', String(index + 1)] : [];
+          args = [data.action === 'cherryPick' ? 'cherry-pick' : 'revert', '--no-edit', ...parent, hash];
+          description = merge ? ' · 父提交 ' + (index + 1) + '（' + detail.parents[index].slice(0, 8) + '）' : '';
+        }
       } else if (data.action === 'reset') {
         const mode = await vscode.window.showQuickPick([
           { label: 'Soft', description: '移动分支，保留暂存区和工作区', flag: '--soft' },
@@ -856,7 +1111,7 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
           { label: 'Hard', description: '重置暂存区和工作区，可能丢失本地改动', flag: '--hard' },
           { label: 'Keep', description: '保留本地修改，遇到冲突时取消', flag: '--keep' }
         ], { title: '将 ' + initial.branch + ' 重置到 ' + short });
-        if (!mode) return;
+        if (!mode) return cancelled;
         args = ['reset', mode.flag, hash, '--'];
         label = '重置分支';
         description = ' · ' + mode.label + ' · ' + mode.description;
@@ -866,19 +1121,19 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
         label = '撤销最新提交';
         description = ' · 改动将保留在工作区';
       } else {
-        if (typeof data.message !== 'string' || !data.message.trim() || data.message === detail.message) return;
+        if (typeof data.message !== 'string' || !data.message.trim() || data.message === detail.message) return cancelled;
         args = ['commit', '--amend', '--only', '-F', '-'];
         label = '修改提交说明';
         description = ' · 提交哈希将改变';
       }
-      if (!await confirm(label + ' ' + short + (initial.branch ? ' · ' + initial.branch : '') + description + '？', label)) return;
+      if (!await confirm(label + ' ' + short + (initial.branch ? ' · ' + initial.branch : '') + description + '？', label)) return cancelled;
       const current = await commitEligibility(root, hash);
       if (!current[data.action] || current.head !== initial.head || current.branch !== initial.branch) {
         throw new Error('确认期间仓库状态已变化，请重新选择提交。');
       }
       return runGit(args, data.action === 'reword' ? { input: data.message } : undefined);
     }
-    if (!['fetch', 'pull', 'push'].includes(data.action)) throw new Error('未知 Git 操作。');
+    if (!['fetch', 'pull'].includes(data.action)) throw new Error('未知 Git 操作。');
     if (data.action === 'pull') {
       const { head, refs } = await readRepository(git, root);
       const current = refs.find(ref => ref.id === 'refs/heads/' + head);
@@ -886,21 +1141,6 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
     }
     const repo = repositories.get(root);
     if (repo) {
-      if (data.action === 'push' && repo.state.HEAD && !repo.state.HEAD.upstream) {
-        const branch = repo.state.HEAD.name;
-        const remotes = repo.state.remotes;
-        if (!branch || !remotes.length) throw new Error('推送需要当前分支和远程仓库。');
-        const remote = remotes.length === 1 ? remotes[0].name : await vscode.window.showQuickPick(
-          remotes.map(item => item.name), { title: '选择推送远程' }
-        );
-        if (remote && await confirm('推送并将 ' + remote + '/' + branch + ' 设为上游分支？', '推送')) {
-          logConsole(root, 'command', 'VS Code Git · 推送并设置上游 ' + remote + '/' + branch);
-          await repo.push(remote, branch, true);
-          logConsole(root, 'output', '操作完成');
-          return;
-        }
-        return;
-      }
       logConsole(root, 'command', 'VS Code Git · ' + data.action);
       await repo[data.action]();
       logConsole(root, 'output', '操作完成');
@@ -921,6 +1161,7 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
   }));
   subscriptions.push(panel.onDidDispose(() => {
     clearTimeout(changedTimer);
+    if (mode !== 'file' && mode !== 'change') shared.states.clear();
     for (const listener of [...subscriptions, ...repoListeners.values()]) listener.dispose();
   }));
 
@@ -931,9 +1172,13 @@ function createSession(panel, extensionUri, git, gitApi, output, shared, initial
   };
 }
 
+function isUnsaved(filename) {
+  return vscode.workspace.textDocuments.some(document =>
+    document.isDirty && document.uri.scheme === 'file' && document.uri.fsPath === filename);
+}
+
 function requireSavedFile(filename) {
-  if (vscode.workspace.textDocuments.some(document =>
-    document.isDirty && document.uri.scheme === 'file' && document.uri.fsPath === filename)) {
+  if (isUnsaved(filename)) {
     throw new Error('请先保存「' + path.basename(filename) + '」中的编辑，再重试。');
   }
 }
@@ -1019,6 +1264,26 @@ function renderPage(webview, extensionUri, mode) {
   </div>
   <div id="notice" role="status" hidden><span></span><button title="关闭消息" aria-label="关闭消息">×</button></div>
   <div id="empty" class="empty" hidden></div>
+  <main id="changeDiff" hidden>
+    <div class="diff-toolbar">
+      <span id="diffPath"></span>
+      <span id="diffSummary" role="status"></span>
+      <button id="prevBlock" title="上一处改动" aria-label="上一处改动">↑</button>
+      <button id="nextBlock" title="下一处改动" aria-label="下一处改动">↓</button>
+      <button id="nativeDiff">原生差异</button>
+      <button id="reloadDiff">刷新</button>
+    </div>
+    <div id="diffHead" class="diff-grid">
+      <span id="diffLeft"></span>
+      <input id="includeAll" type="checkbox" aria-label="暂存或取消暂存全部代码块">
+      <span id="diffRight"></span>
+    </div>
+    <div id="diffRows"></div>
+  </main>
+  <main id="fileHistory" hidden>
+    <div class="workflow-bar"><strong id="historyPath"></strong><button id="moreHistory">加载更多</button></div>
+    <div id="historyEntries" class="workflow-body"></div>
+  </main>
   <main id="history" class="history" hidden>
     <aside class="refs" aria-label="分支与标签">
       <div id="branchTools" class="icon-tools branch-tools" role="toolbar" aria-label="分支操作"></div>
@@ -1046,6 +1311,7 @@ function renderPage(webview, extensionUri, mode) {
         </form>
         <div id="logTools" class="icon-tools log-tools" role="toolbar" aria-label="日志操作"></div>
       </div>
+      <div id="batchTools" class="workflow-bar" hidden></div>
       <div id="logScroll" class="log-scroll">
         <div id="logHeader" class="log-columns table-head" aria-hidden="true">
           <span>图</span><span>提交</span><span class="author-column">作者</span><span class="date-column">日期</span><span class="hash-column">哈希</span>
@@ -1141,11 +1407,14 @@ function renderPage(webview, extensionUri, mode) {
     </form>
   </dialog>
   <div id="popup" class="popup" role="menu" hidden></div>
+  <dialog id="workflow" aria-labelledby="workflowTitle"></dialog>
   <script nonce="${nonce}" src="${resource('graph.js')}"></script>
   <script nonce="${nonce}" src="${resource('controls.js')}"></script>
   <script nonce="${nonce}" src="${resource('tools-ui.js')}"></script>
   <script nonce="${nonce}" src="${resource('workbench.js')}"></script>
   <script nonce="${nonce}" src="${resource('history-actions.js')}"></script>
+  <script nonce="${nonce}" src="${resource('workflows.js')}"></script>
+  ${mode === 'change' ? `<script nonce="${nonce}" src="${resource('change-diff.js')}"></script>` : ''}
 </body>
 </html>`;
 }

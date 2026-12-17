@@ -356,6 +356,20 @@ test('only offer jumps to unloaded parents when more unfiltered history is avail
   assert.equal(rows.at(-1).arrows.length, 0);
 });
 
+test('a long edge across pages returns to its original child instead of the first commit', () => {
+  const commits = Array.from({ length: 260 }, (_, index) => ({
+    hash: String(index), parents: index < 259 ? [String(index + 1)] : []
+  }));
+  commits[25].parents.push('220');
+  const firstPage = layoutGraph(commits.slice(0, 100), true);
+  const [down] = firstPage.rows[26].arrows;
+  assert.equal(down.target, '220');
+  const { rows } = layoutGraph(commits);
+  const [up] = rows[219].arrows;
+  assert.equal(up.target, '25');
+  assert.equal(up.up, true);
+});
+
 test('consecutive long edges reuse arrow columns without overlapping', () => {
   const commits = Array.from({ length: 40 }, (_, index) => ({
     hash: String(index), parents: index < 10 ? [String(index + 30)] : []
@@ -363,4 +377,393 @@ test('consecutive long edges reuse arrow columns without overlapping', () => {
   const { rows, width } = layoutGraph(commits);
   assert.equal(width, 3);
   assert.notEqual(rows[1].arrows[0].column, rows[1].edges[0].column);
+});
+
+test('rollback snapshots detect concurrent edits with the same status and index changes', async context => {
+  const { root, run, write } = await repository(context);
+  const { changeVersion } = require('../src/git');
+  const filename = '[draft].txt';
+  await write(filename, 'base');
+  await run('add', '--', filename);
+  await run('commit', '-m', 'base');
+  await write(filename, 'work');
+  const original = await changeVersion(git, root, filename);
+  assert.equal(await changeVersion(git, root, filename), original);
+  await write(filename, 'edit');
+  assert.notEqual(await changeVersion(git, root, filename), original);
+  await run('add', '--', filename);
+  await write(filename, 'work');
+  assert.notEqual(await changeVersion(git, root, filename), original);
+  await rm(path.join(root, filename));
+  const missing = await changeVersion(git, root, filename);
+  assert.equal(await changeVersion(git, root, filename), missing);
+  assert.notEqual(missing, original);
+});
+
+for (const operation of ['cherry-pick', 'revert']) {
+  test(operation + ' remains active after resolving a conflict until continued or aborted', async context => {
+    const { root, run, write } = await repository(context);
+    await write('file', 'base');
+    await run('add', 'file');
+    await run('commit', '-m', 'base');
+    await run('switch', '-c', 'topic');
+    await write('file', 'target');
+    await run('commit', '-am', 'target');
+    await run('switch', 'main');
+    await write('file', 'local');
+    await run('commit', '-am', 'local');
+    for (const step of ['--abort', '--continue']) {
+      await assert.rejects(run(operation, '--no-edit', 'topic'));
+      assert.equal(await readIntegration(git, root), operation);
+      await write('file', 'resolved');
+      await run('add', 'file');
+      assert.equal(await readIntegration(git, root), operation);
+      await git(root, [operation, step], { env: { GIT_EDITOR: 'true' } });
+      assert.equal(await readIntegration(git, root), undefined);
+      assert.equal(await run('show', 'HEAD:file'), step === '--abort' ? 'local' : 'resolved');
+    }
+  });
+}
+
+test('stage, unstage and roll back selected lines across hunks without touching other edits', async context => {
+  const { readPartial, selectedPatch } = require('../src/partial');
+  const { root, run, write } = await repository(context);
+  const filename = '[partial] 变更.txt';
+  const base = Array.from({ length: 22 }, (_, index) => 'line ' + index).join('\n');
+  const edited = 'first\n' + base.replace('line 12', 'middle').replace('line 21', 'last');
+  await write(filename, base);
+  await run('add', '--', filename);
+  await run('commit', '-m', 'base');
+  await write(filename, edited);
+  const apply = async (action, choose) => {
+    const staged = action === 'unstage';
+    const file = (await readRepository(git, root))[staged ? 'staged' : 'unstaged'][0];
+    const diff = await readPartial(git, root, file, staged);
+    const ids = diff.hunks.flatMap(hunk => hunk.lines.filter(line => choose(line, hunk)).map(line => line.id));
+    const patch = selectedPatch(diff, ids, action !== 'stage');
+    await git(root, ['apply', ...(action === 'rollback' ? [] : ['--cached']), '--whitespace=nowarn', '-'], { input: patch });
+  };
+  await apply('stage', line => ['+first', '-line 21', '+last'].includes(line.text));
+  assert.equal(await run('show', ':' + filename), 'first\n' + base.replace('line 21', 'last'));
+  await apply('unstage', line => line.text === '+first');
+  assert.equal(await run('show', ':' + filename), base.replace('line 21', 'last'));
+  await apply('rollback', line => ['-line 12', '+middle'].includes(line.text));
+  assert.equal(await require('node:fs/promises').readFile(path.join(root, filename), 'utf8'), 'first\n' + base.replace('line 21', 'last'));
+  assert.equal(await run('show', ':' + filename), base.replace('line 21', 'last'));
+});
+
+test('partial additions and deletions respect missing paths and reject invalid selections', async context => {
+  const { readPartial, selectedPatch } = require('../src/partial');
+  const { root, run, write } = await repository(context);
+  const filename = 'added.txt';
+  await write(filename, 'one\ntwo\nthree\n');
+  const partial = async staged => {
+    const state = await readRepository(git, root);
+    return readPartial(git, root, (staged ? state.staged : state.unstaged)[0], staged);
+  };
+  const changes = await partial(false);
+  assert.throws(() => selectedPatch(changes, [999], false));
+  await git(root, ['apply', '--cached', '-'], { input: selectedPatch(changes, [1], false) });
+  assert.equal(await run('show', ':' + filename), 'two\n');
+  await git(root, ['apply', '--cached', '-'], { input: selectedPatch(await partial(true), [0], true) });
+  assert.equal(await run('ls-files'), '');
+  await run('add', '--', filename);
+  await run('commit', '-m', 'create');
+  await rm(path.join(root, filename));
+  await git(root, ['apply', '-'], { input: selectedPatch(await partial(false), [1], true) });
+  assert.equal(await require('node:fs/promises').readFile(path.join(root, filename), 'utf8'), 'two\n');
+});
+
+test('batch operations pick oldest first, revert newest first, and reject duplicates and merges', async context => {
+  const { batchArguments } = require('../src/git');
+  const { root, run, write } = await repository(context);
+  await run('commit', '--allow-empty', '-m', 'base');
+  await run('switch', '-c', 'feature');
+  const commits = [];
+  for (const content of ['first', 'second']) {
+    await write('story', content);
+    await run('add', 'story');
+    await run('commit', '-m', content);
+    commits.unshift((await run('rev-parse', 'HEAD')).trim());
+  }
+  await run('switch', 'main');
+  await run('commit', '--allow-empty', '-m', 'diverge');
+  await run(...await batchArguments(git, root, 'cherryPick', commits));
+  assert.equal(await run('show', 'HEAD:story'), 'second');
+  const picked = (await run('log', '-2', '--format=%H')).trim().split('\n');
+  await run(...await batchArguments(git, root, 'revert', picked));
+  assert.equal(await run('ls-files'), '');
+  await assert.rejects(batchArguments(git, root, 'revert', [picked[0], picked[0]]));
+  await run('merge', '--no-ff', '--no-edit', 'feature');
+  const merge = (await run('rev-parse', 'HEAD')).trim();
+  await assert.rejects(batchArguments(git, root, 'revert', [merge, ...picked]), /合并/);
+});
+
+test('file history follows renames across pages, includes edits and stops at same-name recreation', async context => {
+  const { readFileHistory } = require('../src/git');
+  const { root, run, write } = await repository(context);
+  await write('old [1]', 'original');
+  await run('add', '.');
+  await run('commit', '-m', 'original');
+  await run('mv', 'old [1]', 'middle');
+  await run('commit', '-m', 'rename once');
+  await write('old [1]', 'different');
+  await run('add', '.');
+  await run('commit', '-m', 'unrelated');
+  await run('mv', 'middle', 'new.txt');
+  await run('commit', '-m', 'rename twice');
+  await write('new.txt', 'edited');
+  await run('commit', '-am', 'edit');
+  const head = (await run('rev-parse', 'HEAD')).trim();
+  const page = await readFileHistory(git, root, { path: 'new.txt', hash: head }, 2);
+  assert.deepEqual(page.entries.map(entry => entry.subject), ['edit', 'rename twice']);
+  assert.equal(page.entries[1].previous, 'middle');
+  const next = await readFileHistory(git, root, page.next, 2);
+  assert.deepEqual(next.entries.map(entry => entry.path), ['middle', 'old [1]']);
+  assert.equal(next.next, undefined);
+  const separate = await readFileHistory(git, root, { path: 'old [1]', hash: head });
+  assert.deepEqual(separate.entries.map(entry => entry.subject), ['unrelated']);
+});
+
+test('interactive rebase rewrites messages, squashes, fixes up, drops and reorders from the root', async context => {
+  const { readRebasePlan, runInteractiveRebase } = require('../src/rebase');
+  const { root, run, write } = await repository(context);
+  for (const name of ['one', 'two', 'three', 'four', 'five', 'six']) {
+    await write(name, name);
+    await run('add', name);
+    await run('commit', '-m', name);
+  }
+  const first = (await run('rev-list', '--max-parents=0', 'HEAD')).trim();
+  const plan = await readRebasePlan(git, root, first);
+  const [one, two, three, four, five, six] = plan.entries;
+  const entries = [{ ...one, action: 'reword', message: 'title\n\nbody' },
+    { ...two, action: 'squash' }, { ...three, action: 'fixup' }, { ...four, action: 'drop' },
+    six, { ...five, action: 'reword', message: 'new five\n\n说明' }];
+  const execute = args => runInteractiveRebase(git, root, args, (params, options) => git(root, params, options));
+  await assert.rejects(execute({ ...plan, entries: entries.slice(1) }));
+  await assert.rejects(execute({ ...plan, entries: [{ ...one, action: 'exec' }, ...entries.slice(1)] }));
+  await assert.rejects(execute({ ...plan, entries: [{ ...one, action: 'fixup' }, ...entries.slice(1)] }));
+  await execute({ ...plan, entries });
+  assert.deepEqual((await run('log', '--reverse', '--format=%s')).trim().split('\n'), ['title', 'six', 'new five']);
+  assert.equal((await run('log', '-1', '--format=%B', 'HEAD~2')).trim(), 'title\n\nbody\n\ntwo');
+  assert.equal((await run('log', '-1', '--format=%B')).trim(), 'new five\n\n说明');
+  assert.equal(await run('ls-files', 'four'), '');
+  assert.equal(await run('show', 'HEAD:three'), 'three');
+  await assert.rejects(execute(plan), /变化|当前分支/);
+});
+
+test('interactive rebase can continue after a conflict and use pending reword messages', async context => {
+  const { readRebasePlan, runInteractiveRebase, rebaseEditor } = require('../src/rebase');
+  const { root, run, write } = await repository(context);
+  for (const name of ['base', 'first', 'second', 'third']) {
+    await write('text', name);
+    await run('add', 'text');
+    await run('commit', '-m', name);
+  }
+  const plan = await readRebasePlan(git, root, (await run('rev-parse', 'HEAD~2')).trim());
+  plan.entries[0].action = 'drop';
+  plan.entries[2].action = 'reword';
+  plan.entries[2].message = 'changed after conflict';
+  await assert.rejects(runInteractiveRebase(git, root, plan, (args, options) => git(root, args, options)));
+  assert.equal(await readIntegration(git, root), 'rebase');
+  await write('text', 'second');
+  await run('add', 'text');
+  await git(root, ['rebase', '--continue'], { env: { GIT_EDITOR: rebaseEditor } });
+  assert.equal(await readIntegration(git, root), undefined);
+  assert.equal((await run('log', '-1', '--format=%s')).trim(), 'changed after conflict');
+});
+
+test('push preview shows only outgoing commits and their net file diff, including new branches and divergence', async context => {
+  const { resolvePush, readOutgoing } = require('../src/push');
+  const { root, run, write } = await repository(context);
+  const remote = await mkdtemp(path.join(os.tmpdir(), 'git-wb-bare-'));
+  context.after(() => rm(remote, { recursive: true, force: true }));
+  await git(remote, ['init', '--bare']);
+  await run('remote', 'add', 'origin', remote);
+  await write('readme', 'initial');
+  await run('add', 'readme');
+  await run('commit', '-m', 'initial');
+  const first = await resolvePush(git, root);
+  assert.equal(first.setup, true);
+  assert.deepEqual((await readOutgoing(git, root, first)).files, [{ path: 'readme', status: 'A' }]);
+  await run('push', '-u', 'origin', 'main:trunk');
+  const upToDate = await resolvePush(git, root);
+  assert.equal(upToDate.destination, 'trunk');
+  assert.equal((await readOutgoing(git, root, upToDate)).commits.length, 0);
+  await run('switch', '-c', 'feature');
+  await write('readme', 'changes');
+  await run('commit', '-am', 'changed');
+  const feature = await resolvePush(git, root);
+  const outgoing = await readOutgoing(git, root, feature);
+  assert.deepEqual(outgoing.commits.map(commit => commit.subject), ['changed']);
+  assert.equal(outgoing.files[0].status, 'M');
+  await run('switch', 'main');
+  await run('commit', '--allow-empty', '-m', 'new');
+  await run('update-ref', 'refs/remotes/origin/trunk', 'feature');
+  const diverged = await resolvePush(git, root);
+  assert.notEqual(diverged.hash, upToDate.hash);
+  assert.equal((await readOutgoing(git, root, diverged)).diverged, true);
+  await run('config', 'remote.origin.push', 'refs/heads/*:refs/heads/review/*');
+  assert.equal((await resolvePush(git, root, 'refs/heads/main')).destination, 'review/main');
+});
+
+test('a batch cherry-pick can skip a conflicting commit and continue the remaining sequence', async context => {
+  const { batchArguments } = require('../src/git');
+  const { root, run, write } = await repository(context);
+  await write('conflict', 'base');
+  await run('add', '.');
+  await run('commit', '-m', 'base');
+  await run('switch', '-c', 'topic');
+  for (const file of ['first', 'conflict', 'last']) {
+    await write(file, 'new ' + file);
+    await run('add', file);
+    await run('commit', '-m', file);
+  }
+  const hashes = (await run('log', '-3', '--format=%H')).trim().split('\n');
+  await run('switch', 'main');
+  await write('conflict', 'main');
+  await run('commit', '-am', 'local');
+  const args = await batchArguments(git, root, 'cherryPick', hashes);
+  await assert.rejects(run(...args));
+  assert.equal(await readIntegration(git, root), 'cherry-pick');
+  await run('cherry-pick', '--skip');
+  assert.equal(await readIntegration(git, root), undefined);
+  assert.equal(await run('show', 'HEAD:conflict'), 'main');
+  assert.deepEqual((await run('log', '-2', '--format=%s')).trim().split('\n'), ['last', 'first']);
+});
+
+test('file history retains a manual merge resolution and its earlier renamed path', async context => {
+  const { readFileHistory } = require('../src/git');
+  const { root, run, write } = await repository(context);
+  await write('old', 'base');
+  await run('add', '.');
+  await run('commit', '-m', 'base');
+  await run('mv', 'old', 'current');
+  await run('commit', '-m', 'rename');
+  await run('switch', '-c', 'topic');
+  await write('current', 'topic');
+  await run('commit', '-am', 'topic');
+  await run('switch', 'main');
+  await write('current', 'main');
+  await run('commit', '-am', 'main');
+  await assert.rejects(run('merge', '--no-edit', 'topic'));
+  await write('current', 'combined');
+  await run('commit', '-am', 'resolved');
+  const hash = (await run('rev-parse', 'HEAD')).trim();
+  const history = await readFileHistory(git, root, { hash, path: 'current' });
+  assert.deepEqual(history.entries.map(item => item.subject), ['resolved', 'topic', 'main', 'rename', 'base']);
+  assert.equal(history.entries.at(-1).path, 'old');
+});
+
+test('partial selection rejects binary content and detects a stale preview', async context => {
+  const { readPartial } = require('../src/partial');
+  const { root, run, write } = await repository(context);
+  await write('test', 'base\n');
+  await run('add', 'test');
+  await run('commit', '-m', 'base');
+  await write('test', 'changed\n');
+  const file = (await readRepository(git, root)).unstaged[0];
+  const preview = await readPartial(git, root, file, false);
+  await write('test', 'different\n');
+  assert.notEqual((await readPartial(git, root, file, false)).version, preview.version);
+  await write('test', Buffer.from([0, 3, 7]));
+  await assert.rejects(readPartial(git, root, file, false), /文本/);
+});
+
+test('inline diff separates nearby blocks in one Git hunk and toggles them without losing staged lines', async context => {
+  const { readInlineDiff, selectedPatch } = require('../src/partial');
+  const { root, run, write } = await repository(context);
+  const filename = 'changes [1].txt';
+  await write(filename, 'top\nbefore\nunchanged\nother\nend\n');
+  await run('add', filename);
+  await run('commit', '-m', 'base');
+  await write(filename, 'top\nafter\nunchanged\nother\nend\n');
+  await run('add', filename);
+  const working = 'top\nafter\nunchanged\nnext\nend\n';
+  await write(filename, working);
+  const diff = await readInlineDiff(git, root, await readRepository(git, root), filename, false);
+  assert.equal(diff.blocks.length, 2);
+  assert.deepEqual(diff.included, diff.blocks[0]);
+  const included = new Set(diff.included);
+  const toggle = async (ids, checked) => {
+    const patch = selectedPatch(diff, ids, !checked, included);
+    await git(root, ['apply', '--cached', '-'], { input: patch });
+    for (const id of ids) checked ? included.add(id) : included.delete(id);
+  };
+  await toggle(diff.blocks[1], true);
+  assert.equal(await run('show', ':' + filename), working);
+  await toggle(diff.blocks[0], false);
+  assert.equal(await run('show', ':' + filename), 'top\nbefore\nunchanged\nnext\nend\n');
+  await toggle(diff.blocks[0], true);
+  await toggle(diff.blocks[1], false);
+  assert.equal(await run('show', ':' + filename), 'top\nafter\nunchanged\nother\nend\n');
+  assert.equal(await require('node:fs/promises').readFile(path.join(root, filename), 'utf8'), working);
+});
+
+test('overlapping staged and working changes keep the original index as the unchecked version', async context => {
+  const { readInlineDiff, selectedPatch } = require('../src/partial');
+  const { root, run, write } = await repository(context);
+  await write('text', 'old');
+  await run('add', 'text');
+  await run('commit', '-m', 'base');
+  await write('text', 'index');
+  await run('add', 'text');
+  await write('text', 'local');
+  const diff = await readInlineDiff(git, root, await readRepository(git, root), 'text', false);
+  assert.equal(diff.blocks.length, 1);
+  assert.equal(diff.left, '暂存区');
+  const ids = diff.blocks[0];
+  await git(root, ['apply', '--cached', '-'], { input: selectedPatch(diff, ids, false, new Set()) });
+  assert.equal(await run('show', ':text'), 'local');
+  await git(root, ['apply', '--cached', '-'], { input: selectedPatch(diff, ids, true, new Set(ids)) });
+  assert.equal(await run('show', ':text'), 'index');
+});
+
+test('a single addition next to an unterminated last line can be checked and unchecked', async context => {
+  const { readInlineDiff, selectedPatch } = require('../src/partial');
+  const { root, run, write } = await repository(context);
+  await write('text', 'before');
+  await run('add', 'text');
+  await run('commit', '-m', 'base');
+  await write('text', 'after');
+  const diff = await readInlineDiff(git, root, await readRepository(git, root), 'text', false);
+  const added = diff.blocks[0][1];
+  await git(root, ['apply', '--cached', '-'], { input: selectedPatch(diff, [added], false, new Set()) });
+  assert.equal(await run('show', ':text'), 'before\nafter');
+  await git(root, ['apply', '--cached', '-'], { input: selectedPatch(diff, [added], true, new Set([added])) });
+  assert.equal(await run('show', ':text'), 'before');
+});
+
+test('a staged rename still allows a working edit on the destination to be checked', async context => {
+  const { readInlineDiff, selectedPatch } = require('../src/partial');
+  const { root, run, write } = await repository(context);
+  await write('old', 'first\nsecond\nthird\n');
+  await run('add', 'old');
+  await run('commit', '-m', 'base');
+  await run('mv', 'old', 'new');
+  await write('new', 'first\nupdated\nthird\n');
+  const diff = await readInlineDiff(git, root, await readRepository(git, root), 'new', false);
+  assert.equal(diff.left, '暂存区');
+  await git(root, ['apply', '--cached', '-'], { input: selectedPatch(diff, diff.blocks[0], false, new Set()) });
+  assert.equal(await run('show', ':new'), 'first\nupdated\nthird\n');
+  assert.equal(await run('ls-files'), 'new\n');
+});
+
+test('native diff controls follow the editable line numbers and show the real index selection', async context => {
+  const { readInlineDiff, nativeBlocks } = require('../src/partial');
+  const { root, write, run } = await repository(context);
+  await write('sample.ts', 'a\nb\nc\nd\ne\nf\n');
+  await run('add', 'sample.ts');
+  await run('commit', '-m', 'base');
+  await write('sample.ts', 'a\nb1\nb2\nc\nd\ne\nf\n');
+  await run('add', 'sample.ts');
+  await write('sample.ts', 'a\nb1\nb2\nc\ne\nf\ng\n');
+  const diff = await readInlineDiff(git, root, await readRepository(git, root), 'sample.ts', false);
+  assert.deepEqual(nativeBlocks(diff), [
+    { line: 1, checked: true, partial: false },
+    { line: 4, checked: false, partial: false },
+    { line: 6, checked: false, partial: false }
+  ]);
+  diff.included = [diff.blocks[0][0]];
+  assert.deepEqual(nativeBlocks(diff)[0], { line: 1, checked: false, partial: true });
 });

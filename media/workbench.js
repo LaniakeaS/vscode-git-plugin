@@ -17,6 +17,8 @@ let ref = '';
 let filters = {};
 let commits = [];
 let selectedHash;
+let selectionAnchor;
+const selectedCommits = new Set();
 let selectedParent = 0;
 let selectedDetail;
 let groupFiles = true;
@@ -37,6 +39,10 @@ function call(type, data, repository = root) {
 }
 
 window.addEventListener('message', ({ data }) => {
+  if (data.event === 'preferences') {
+    restorePreferences(data.data);
+    return;
+  }
   if (data.event === 'view') {
     setView(data.view);
     return;
@@ -50,7 +56,8 @@ window.addEventListener('message', ({ data }) => {
     return;
   }
   if (data.event === 'changed') {
-    if (!busy && (!data.roots.length || !root || data.roots.includes(root))) refresh().catch(report);
+    if (surface.contains('surface-change')) return refreshChangeDiff().catch(report);
+    if (!data.roots.length || !root || data.roots.includes(root)) refresh(root, false, !data.roots.length).catch(report);
     return;
   }
   const request = pending.get(data.id);
@@ -74,9 +81,19 @@ function button(text, className, onClick) {
   return node;
 }
 
-function report(error) {
-  notice.firstElementChild.textContent = error.message || String(error);
+let noticeTimer;
+
+function showNotice(kind, text, duration) {
+  clearTimeout(noticeTimer);
+  notice.dataset.kind = kind;
+  notice.firstElementChild.textContent = text;
+  notice.lastElementChild.hidden = kind === 'running';
   notice.hidden = false;
+  if (duration) noticeTimer = setTimeout(() => { notice.hidden = true; }, duration);
+}
+
+function report(error) {
+  showNotice('error', error.message || String(error));
 }
 
 function setView(nextView) {
@@ -120,16 +137,18 @@ function showView() {
   });
 }
 
+const integrationLabels = { merge: '合并', rebase: '变基', 'cherry-pick': '拣选', revert: '还原' };
+
 function renderConflicts(files) {
   const integration = state.integration;
-  const label = integration === 'rebase' ? '变基' : '合并';
+  const label = integrationLabels[integration] || '操作';
   const available = Boolean(integration || files.length);
   byId('conflictCount').textContent = files.length || '';
   byId('conflictsTab').hidden = !available;
   byId('conflictTitle').textContent = integration ? label + '进行中' : '解决冲突';
   byId('continueConflict').textContent = '继续' + label;
   byId('continueConflict').hidden = !integration;
-  byId('skipConflict').hidden = integration !== 'rebase';
+  byId('skipConflict').hidden = !integration || integration === 'merge';
   byId('abortConflict').textContent = '中止' + label;
   byId('abortConflict').hidden = !integration;
   const list = byId('conflictFiles');
@@ -157,12 +176,12 @@ function renderConflictFile() {
   byId('acceptLocal').textContent = integration ? '接受我的版本' : '接受当前侧';
   byId('acceptIncoming').textContent = integration ? '接受对方版本' : '接受传入侧';
   byId('conflictFile').textContent = selected.length > 1 ? '已选 ' + selected.length + ' 个文件'
-    : selected[0] || (count ? '请选择冲突文件' : '所有冲突已解决');
+    : selected[0] || (count ? '请选择冲突文件' : '没有未解决的冲突');
   byId('conflictHint').textContent = count
     ? integration === 'rebase' ? '我的版本来自正在重放的提交，对方版本来自变基目标及已重放的提交。'
       : integration === 'merge' ? '我的版本来自当前分支，对方版本来自正在合并的分支。'
         : '选择保留的一侧，或手动编辑结果。'
-    : integration === 'rebase' ? '继续变基以完成操作。' : '继续合并以完成操作。';
+    : '可继续' + integrationLabels[integration] + '，或中止当前操作。';
   syncConflictButtons(count);
 }
 
@@ -178,10 +197,7 @@ function syncConflictButtons(count) {
   }
 }
 
-async function refresh(nextRoot = root) {
-  const version = ++refreshVersion;
-  const scan = await call('scan');
-  if (version !== refreshVersion) return;
+function updateRepositoryList(scan, nextRoot) {
   const repository = scan.repositories.find(item => item.root === nextRoot) ||
     scan.repositories.find(item => item.root === scan.active) || scan.repositories[0];
   const previousRoot = root;
@@ -193,8 +209,9 @@ async function refresh(nextRoot = root) {
     return option;
   }));
   repoSelect.value = root || '';
-  repoSelect.disabled = !root;
+  repoSelect.disabled = busy || !root;
   if (previousRoot !== root) {
+    notice.hidden = true;
     closePopup(false);
     clearComparison();
     if (previousRoot) drafts.set(previousRoot, byId('message').value);
@@ -207,6 +224,12 @@ async function refresh(nextRoot = root) {
     filters = {};
     filtersForm.reset();
     selectedHash = undefined;
+    selectedCommits.clear();
+    selectionAnchor = undefined;
+    byId('batchTools').hidden = true;
+    commits = [];
+    logLayout = undefined;
+    loadingLog = false;
     selectedParent = 0;
     byId('refSearch').value = '';
     byId('message').value = drafts.get(root) || '';
@@ -226,14 +249,25 @@ async function refresh(nextRoot = root) {
   if (!root) byId('changeCount').textContent = '';
   showView();
   syncButtons();
-  if (!root) return;
-  const nextState = await call('status');
+}
+
+async function refresh(nextRoot = root, force = true, scanFolders = true) {
+  const version = ++refreshVersion;
+  if (scanFolders) {
+    const scan = await call('scan');
+    if (version !== refreshVersion) return;
+    updateRepositoryList(scan, nextRoot);
+    if (!root) return;
+  }
+  const nextState = await call('status', { force });
   if (version !== refreshVersion) return;
+  const historyChanged = force || !state || nextState.headHash !== state.headHash ||
+    nextState.head !== state.head || JSON.stringify(nextState.refs) !== JSON.stringify(state.refs);
   const hadConflicts = state?.unstaged.some(file => file.status === 'U');
   state = nextState;
   const conflicts = state.unstaged.filter(file => file.status === 'U');
   renderConflicts(conflicts);
-  if (conflicts.length && (!hadConflicts || focusConflicts)) {
+  if ((conflicts.length && !hadConflicts) || (focusConflicts && (state.integration || conflicts.length))) {
     view = 'conflicts';
     closePopup(false);
   } else if (!conflicts.length && !state.integration && view === 'conflicts') {
@@ -244,18 +278,24 @@ async function refresh(nextRoot = root) {
   if (selectedRefId && selectedRefId !== 'HEAD' && !state.refs.some(item => item.id === selectedRefId)) selectedRefId = 'HEAD';
   byId('head').textContent = state.head === 'HEAD' ? '分离 HEAD' : state.head;
   byId('head').title = byId('head').textContent;
-  if (branchOptions.mine) {
+  const hasHistory = !surface.contains('surface-sidebar');
+  if (hasHistory && historyChanged && branchOptions.mine) {
     refreshMyBranches().then(() => {
       if (version === refreshVersion) renderRefs();
     }).catch(report);
   }
-  renderRefs();
-  renderRefFilter();
-  renderChanges();
+  if (hasHistory && historyChanged) {
+    renderRefs();
+    renderRefFilter();
+  }
+  if (!surface.contains('surface-dock')) renderChanges();
+  else syncButtons();
   showView();
   if (view === 'console') await refreshConsole();
   if (view === 'shelf') await refreshStashes();
-  if (!surface.contains('surface-sidebar')) await loadLog();
+  if (hasHistory && historyChanged && version === refreshVersion) {
+    await loadLog({ preserve: commits.length > 0 });
+  }
 }
 
 function syncButtons() {
@@ -290,6 +330,7 @@ function syncButtons() {
     }
   }
   repoSelect.disabled = busy || !root;
+  byId('refresh').disabled = busy;
 }
 
 function renderRefs() {
@@ -297,7 +338,10 @@ function renderRefs() {
   syncButtons();
 }
 
-async function loadLog({ append = false, resetScroll = false, targetHash } = {}) {
+const logRowHeight = 34;
+let logLayout;
+
+async function loadLog({ append = false, resetScroll = false, targetHash, preserve = false } = {}) {
   if (!root || (append && loadingLog)) return;
   const version = ++logVersion;
   loadingLog = true;
@@ -306,23 +350,50 @@ async function loadLog({ append = false, resetScroll = false, targetHash } = {})
   try {
     const { head, headHash } = state ?? {};
     const browsingOtherBranch = head && head !== 'HEAD' && /^refs\/(heads|remotes)\//.test(ref) && ref !== 'refs/heads/' + head;
+    const scroll = byId('logScroll');
+    const firstVisible = Math.floor(scroll.scrollTop / logRowHeight);
+    const anchor = preserve && scroll.scrollTop ? commits[firstVisible]?.hash : undefined;
+    const topGap = scroll.scrollTop - firstVisible * logRowHeight;
+    const previousLength = preserve ? commits.length : 0;
+    const keepHash = preserve && commits.some(commit => commit.hash === selectedHash) ? selectedHash : undefined;
+    let seek = targetHash;
     const loaded = append ? commits.slice() : [];
     let page;
     do {
+      const limit = seek ? 2500 : Math.max(100, Math.min(2500, previousLength - loaded.length));
       page = await call('log', {
+        limit,
         ...filters, ...graphOptions, ref, anchor: anchorHash, offset: loaded.length,
         currentBranchHead: browsingOtherBranch ? headHash : undefined
       });
       if (version !== logVersion) return;
       loaded.push(...page.commits);
-    } while (targetHash && page.hasMore && !page.commits.some(commit => commit.hash === targetHash));
+      if (page.hasMore && keepHash && !seek && loaded.length >= previousLength && !loaded.some(commit => commit.hash === keepHash)) {
+        // An amend or rebase may have removed the old selection from history entirely.
+        if (await call('reachable', { hash: keepHash, ref: anchorHash || ref })) seek = keepHash;
+        if (version !== logVersion) return;
+      }
+    } while (page.hasMore && (loaded.length < previousLength || (seek && !page.commits.some(commit => commit.hash === seek))));
+    if (seek) {
+      const targetIndex = loaded.findIndex(commit => commit.hash === seek);
+      const pageEnd = Math.ceil((targetIndex + 1) / 100) * 100;
+      if (pageEnd && pageEnd < loaded.length) {
+        loaded.length = pageEnd;
+        page.hasMore = true;
+      }
+    }
     commits = loaded;
     const nextHash = commits.find(commit => commit.hash === (targetHash || selectedHash))?.hash || commits[0]?.hash;
     if (resetScroll) byId('logScroll').scrollTop = 0;
     byId('loadMore').hidden = !page.hasMore;
-    renderLog();
+    const anchorIndex = anchor ? commits.findIndex(commit => commit.hash === anchor) : -1;
+    renderLog(anchorIndex < 0 ? undefined : anchorIndex * logRowHeight + topGap);
     if (append || targetHash) return true;
-    await selectCommit(nextHash, nextHash === selectedHash ? selectedParent : 0);
+    if (preserve && selectedCommits.size > 1) {
+      const visible = new Set(commits.map(commit => commit.hash));
+      for (const hash of selectedCommits) if (!visible.has(hash)) selectedCommits.delete(hash);
+    }
+    await selectCommit(nextHash, nextHash === selectedHash ? selectedParent : 0, preserve && selectedCommits.has(nextHash));
   } finally {
     if (version === logVersion) {
       loadingLog = false;
@@ -332,7 +403,7 @@ async function loadLog({ append = false, resetScroll = false, targetHash } = {})
   }
 }
 
-function renderLog() {
+function renderLog(scrollTop) {
   const list = byId('commits');
   const filtered = graphOptions.firstParent || graphOptions.noMerges ||
     filters.query || filters.author || filters.path || filters.since || filters.until;
@@ -347,13 +418,37 @@ function renderLog() {
     if (!labels.has(item.target)) labels.set(item.target, []);
     labels.get(item.target).push(item);
   }
-  list.replaceChildren(...commits.map((commit, index) => {
-    const row = button('', 'log-columns commit-row', () => selectCommit(commit.hash).catch(report));
+  logLayout = { rows, graphWidth, labels };
+  list.style.height = commits.length ? commits.length * logRowHeight + 'px' : '';
+  list.replaceChildren();
+  if (!commits.length) list.append(element('div', 'hint', '没有符合条件的提交。'));
+  if (scrollTop !== undefined) scroll.scrollTop = scrollTop;
+  renderVisibleRows();
+}
+
+function renderVisibleRows() {
+  if (!logLayout || !commits.length) return;
+  const { rows, graphWidth, labels } = logLayout;
+  const scroll = byId('logScroll');
+  const list = byId('commits');
+  const first = Math.max(0, Math.floor(scroll.scrollTop / logRowHeight) - 10);
+  const end = Math.min(commits.length, Math.ceil((scroll.scrollTop + scroll.clientHeight) / logRowHeight) + 10);
+  for (const row of [...list.children]) {
+    if (Number(row.dataset.index) < first || Number(row.dataset.index) >= end) row.remove();
+  }
+  let existing = list.firstElementChild;
+  for (let index = first; index < end; index++) {
+    if (existing && Number(existing.dataset.index) === index) {
+      existing = existing.nextElementSibling;
+      continue;
+    }
+    const commit = commits[index];
+    const row = button('', 'log-columns commit-row', event => chooseLogRow(commit.hash, event).catch(report));
     row.dataset.hash = commit.hash;
     wireCommitMenu(row, commit, () => {
       if (selectedHash !== commit.hash) selectCommit(commit.hash).catch(report);
     });
-    row.setAttribute('aria-pressed', String(commit.hash === selectedHash));
+    row.setAttribute('aria-pressed', String(selectedCommits.has(commit.hash)));
     const graph = drawGraph(rows[index], graphWidth);
     const subject = element('span', 'subject', commit.subject || '（无提交说明）');
     subject.title = commit.subject;
@@ -378,10 +473,27 @@ function renderLog() {
     hash.title = commit.hash;
     hash.classList.add('hash-column');
     row.append(graph, subject, author, date, hash);
-    return row;
-  }));
-  if (!commits.length) list.append(element('div', 'hint', '没有符合条件的提交。'));
+    row.dataset.index = index;
+    row.style.top = index * logRowHeight + 'px';
+    list.insertBefore(row, existing);
+  }
 }
+
+function revealLogRow(hash, center = true) {
+  const index = commits.findIndex(commit => commit.hash === hash);
+  if (index < 0) return;
+  const scroll = byId('logScroll');
+  const height = scroll.clientHeight - byId('logHeader').offsetHeight;
+  const top = index * logRowHeight;
+  if (center) scroll.scrollTop = Math.max(0, top - (height - logRowHeight) / 2);
+  else if (top < scroll.scrollTop) scroll.scrollTop = top;
+  else if (top + logRowHeight > scroll.scrollTop + height) scroll.scrollTop = top + logRowHeight - height;
+  renderVisibleRows();
+  byId('commits').querySelector('[data-hash="' + hash + '"]')?.focus({ preventScroll: true });
+}
+
+byId('logScroll').addEventListener('scroll', renderVisibleRows);
+new ResizeObserver(renderVisibleRows).observe(byId('logScroll'));
 
 function drawGraph(row, width) {
   const height = 34;
@@ -422,24 +534,54 @@ function drawGraph(row, width) {
     jump.title = (arrow.up ? '跳转到子提交 ' : '跳转到父提交 ') + arrow.target.slice(0, 8);
     jump.addEventListener('click', event => {
       event.stopPropagation();
-      const target = byId('commits').querySelector('[data-hash="' + arrow.target + '"]');
-      if (!target) return jumpTo(arrow.target).catch(report);
-      target.focus({ preventScroll: true });
-      target.scrollIntoView({ block: 'center' });
-      selectCommit(arrow.target).catch(report);
+      focusGraphCommit(arrow.target).catch(report);
     });
     graph.append(jump);
   }
   return graph;
 }
 
-async function selectCommit(hash, parentIndex = 0) {
+async function focusGraphCommit(hash) {
+  if (!commits.some(commit => commit.hash === hash)) {
+    const loaded = await loadLog({ append: true, targetHash: hash });
+    if (!loaded) return;
+  }
+  if (!commits.some(commit => commit.hash === hash)) throw new Error('当前历史中找不到该提交。');
+  revealLogRow(hash);
+  await selectCommit(hash);
+}
+
+async function chooseLogRow(hash, event) {
+  const anchorIndex = event.shiftKey ? commits.findIndex(commit => commit.hash === selectionAnchor) : -1;
+  if (anchorIndex >= 0) {
+    const index = commits.findIndex(commit => commit.hash === hash);
+    if (!event.ctrlKey && !event.metaKey) selectedCommits.clear();
+    for (const commit of commits.slice(Math.min(index, anchorIndex), Math.max(index, anchorIndex) + 1)) {
+      selectedCommits.add(commit.hash);
+    }
+  } else if (event.ctrlKey || event.metaKey) {
+    if (selectedCommits.has(hash) && selectedCommits.size > 1) {
+      selectedCommits.delete(hash);
+      hash = [...selectedCommits].at(-1);
+    }
+    selectionAnchor = hash;
+  } else return selectCommit(hash);
+  return selectCommit(hash, 0, true);
+}
+
+async function selectCommit(hash, parentIndex = 0, keepSelection = false) {
   const version = ++detailVersion;
+  if (!keepSelection) {
+    selectedCommits.clear();
+    selectionAnchor = hash;
+  }
+  if (hash) selectedCommits.add(hash);
   selectedHash = hash;
   selectedParent = parentIndex;
   for (const row of byId('commits').querySelectorAll('[data-hash]')) {
-    row.setAttribute('aria-pressed', String(row.dataset.hash === hash));
+    row.setAttribute('aria-pressed', String(selectedCommits.has(row.dataset.hash)));
   }
+  renderBatchTools();
   renderDetail(undefined, Boolean(hash));
   if (!hash) return;
   const detail = await call('detail', { hash, parentIndex }).catch(error => {
@@ -477,7 +619,7 @@ function renderDetail(detail, loading = false) {
   parents.value = detail.parentIndex;
   const actions = element('div', 'detail-actions');
   const revision = { hash: detail.hash, parentIndex: detail.parentIndex };
-  actions.append(
+  if (selectedCommits.size === 1) actions.append(
     button('复制哈希', '', () => call('copy', revision).catch(report)),
     actionButton('从此处建分支', 'branch', revision),
     actionButton('拣选', 'cherryPick', revision),
@@ -537,6 +679,11 @@ function fileRow(file, data, action, basename = file.path, openType = data.snaps
     target.append(element('span', 'file-directory', directory));
   }
   row.append(target);
+  if (data.hash && !data.snapshot) {
+    const history = button('历史', 'history-file', () => call('openHistory', { ...data, path: file.path }).catch(report));
+    history.title = '查看文件提交历史 · ' + file.path;
+    row.append(history);
+  }
   if (action) {
     target.setAttribute('aria-haspopup', 'menu');
     row.addEventListener('contextmenu', event => {
@@ -582,7 +729,8 @@ function showChangeFileMenu(file, data, action, target, position) {
       request('打开合并编辑器', 'openConflict'),
       operation(integration ? '接受我的版本…' : '接受当前侧…', 'acceptLocal'),
       operation(integration ? '接受对方版本…' : '接受传入侧…', 'acceptIncoming')
-    ] : [request('显示差异', 'diff'),
+    ] : [request('显示原生差异', 'diff'),
+      { label: '按行勾选或回滚…', run: () => call('diff', { ...selection, lines: true }, repository) },
       { label: '在新窗口中显示差异', run: () => call('diff', { ...selection, newWindow: true }, repository) },
       request('比较 HEAD、暂存区和工作区', 'compareChangeVersions')]),
     ...(canOpen && !conflict ? [request('在编辑器中打开', 'openChangeFile')] : []),
@@ -595,6 +743,7 @@ function showChangeFileMenu(file, data, action, target, position) {
     ...(canOpen ? [operation('删除文件…', 'deleteChange')] : []),
     null,
     ...(!conflict ? [request('导出补丁…', 'exportChangePatch'), request('复制补丁', 'copyChangePatch')] : []),
+    ...(!untracked && !conflict ? [request('查看文件提交历史', 'openHistory')] : []),
     ...(canOpen && !untracked ? [request('查看文件时间线', 'changeFileTimeline')] : []),
     request('复制仓库相对路径', 'copyChangePath')
   ];
@@ -620,7 +769,7 @@ function renderChanges() {
   list.replaceChildren();
   const conflicts = state.unstaged.filter(file => file.status === 'U');
   if (conflicts.length || state.integration) {
-    const resolution = button(conflicts.length ? '合并冲突 · ' + conflicts.length + ' 个文件' : '继续处理 Git 操作',
+    const resolution = button(conflicts.length ? (integrationLabels[state.integration] || '') + '冲突 · ' + conflicts.length + ' 个文件' : '继续处理 Git 操作',
       'change-conflicts-link', () => setView('conflicts'));
     list.append(resolution);
   }
@@ -708,26 +857,62 @@ function setShelfFilter(shelves) {
   refreshStashes().catch(report);
 }
 
+const operationLabels = {
+  interactiveRebase: '交互式变基',
+  fetch: '获取', fetchAll: '获取所有远程', fetchRef: '获取分支', pull: '拉取', pullRef: '拉取',
+  pullRefRebase: '拉取并变基', push: '推送', pushRef: '推送分支', updateRef: '更新分支',
+  merge: '合并', rebase: '变基', checkoutRebase: '切换并变基', switch: '切换分支或标签',
+  branch: '创建分支', branchFromCommit: '创建分支', rename: '重命名分支', delete: '删除引用',
+  worktree: '创建工作树', index: '构建提交图索引', checkoutCommit: '检出提交', tagCommit: '创建标签',
+  cherryPick: '拣选提交', revert: '还原提交', reset: '重置分支', undo: '撤销提交', reword: '修改提交说明',
+  stage: '暂存', unstage: '取消暂存', stageEmpty: '暂存空文件', ignoreChange: '添加到 .gitignore',
+  rollbackChange: '回滚改动', deleteChange: '删除文件', shelve: '搁置改动', stash: '保存 Stash',
+  stashChange: '保存文件到 Stash', applyStash: '恢复快照', dropStash: '删除快照',
+  acceptLocal: '接受本地版本', acceptIncoming: '接受传入版本', markResolved: '标记冲突已解决',
+  conflictContinue: '继续操作', conflictSkip: '跳过提交', conflictAbort: '中止操作'
+};
+
 async function operate(action, data = {}, operationRoot = root) {
   if (busy || operationRoot !== root) return;
   busy = true;
-  notice.hidden = true;
+  const label = ['push', 'pushRef'].includes(action) && !data.token ? '准备推送预览'
+    : action === 'commit' ? (data.push ? '提交并推送' : data.amend ? '修正提交' : '提交')
+    : operationLabels[action] || 'Git 操作';
+  const target = data.ref && data.ref !== 'HEAD' && !['fetchAll', 'index', 'push', 'pull', 'fetch'].includes(action)
+    ? ' · ' + data.ref.replace(/^refs\/(heads|remotes|tags)\//, '') : '';
+  showNotice('running', '正在' + label + target + '…');
   syncButtons();
   try {
     const result = await call('operation', { action, ...data }, operationRoot);
-    if (result?.conflicts) focusConflicts = true;
     if (action === 'commit' && result?.committed) {
       drafts.delete(operationRoot);
-      if (root === operationRoot && byId('message').value === data.message) byId('message').value = '';
-      byId('amendCommit').checked = false;
-      if (result.pushError) report(new Error('提交已创建，推送失败。\n' + result.pushError));
+      if (root === operationRoot) {
+        if (byId('message').value === data.message) byId('message').value = '';
+        byId('amendCommit').checked = false;
+      }
+    }
+    if (root !== operationRoot) return;
+    if (result?.pushPreview) {
+      notice.hidden = true;
+      showPushPreview(operationRoot, result.pushPreview, result.committed);
+    } else if (result?.conflicts) {
+      focusConflicts = true;
+      showNotice('warning', label + '出现冲突，请在「冲突处理」中解决。');
+    } else if (result?.pushError) {
+      showNotice('error', '提交成功，推送失败。\n' + result.pushError);
+    } else if (result?.warning) {
+      if (result.stopped) focusConflicts = true;
+      showNotice('warning', result.warning);
+    } else if (result?.cancelled) {
+      showNotice('info', '已取消' + label, 1800);
+    } else {
+      showNotice('success', label + '成功' + target, 3500);
     }
   } catch (error) {
-    report(error);
+    if (root === operationRoot) showNotice('error', (data.afterCommit ? '提交成功，' : '') + label + '失败' + target + '\n' + error.message);
   } finally {
     busy = false;
     syncButtons();
-    refresh().catch(report);
   }
 }
 
@@ -751,7 +936,7 @@ for (const id of ['acceptLocal', 'acceptIncoming', 'markResolved']) {
 for (const [id, action] of Object.entries({
   continueConflict: 'conflictContinue', skipConflict: 'conflictSkip', abortConflict: 'conflictAbort'
 })) {
-  byId(id).addEventListener('click', () => operate(action));
+  byId(id).addEventListener('click', () => operate(action, { integration: state.integration }));
 }
 byId('consoleTab').addEventListener('click', () => setView('console'));
 byId('shelfTab').addEventListener('click', () => setView('shelf'));
@@ -772,10 +957,11 @@ byId('clearConsole').addEventListener('click', async () => {
 });
 byId('groupFiles').addEventListener('click', () => {
   groupFiles = !groupFiles;
+  savePreferences({ groupFiles });
   renderCommitFiles();
 });
 byId('loadMore').addEventListener('click', () => loadLog({ append: true }).catch(report));
-byId('parents').addEventListener('change', event => selectCommit(selectedHash, Number(event.target.value)).catch(report));
+byId('parents').addEventListener('change', event => selectCommit(selectedHash, Number(event.target.value), true).catch(report));
 byId('commitForm').addEventListener('submit', event => {
   event.preventDefault();
   operate('commit', { message: byId('message').value, amend: byId('amendCommit').checked,
@@ -813,19 +999,19 @@ byId('commits').addEventListener('keydown', event => {
   const hash = event.target.dataset.hash;
   if (!hash) return;
   let next;
-  if (event.key === 'ArrowDown') next = event.target.nextElementSibling;
-  if (event.key === 'ArrowUp') next = event.target.previousElementSibling;
+  if (event.key === 'ArrowDown') next = commits[Number(event.target.dataset.index) + 1]?.hash;
+  if (event.key === 'ArrowUp') next = commits[Number(event.target.dataset.index) - 1]?.hash;
   if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
     const commit = commits.find(item => item.hash === hash);
     const related = event.key === 'ArrowLeft'
       ? commit.parents.find(parent => commits.some(item => item.hash === parent))
       : commits.find(item => item.parents.includes(hash))?.hash;
-    if (related) next = byId('commits').querySelector('[data-hash="' + related + '"]');
+    next = related;
   }
-  if (!next?.dataset.hash) return;
+  if (!next) return;
   event.preventDefault();
-  next.focus();
-  selectCommit(next.dataset.hash).catch(report);
+  revealLogRow(next, false);
+  chooseLogRow(next, event).catch(report);
 });
 document.querySelectorAll('[data-action]').forEach(node => {
   node.addEventListener('click', () => operate(node.dataset.action, { ref }));
@@ -834,4 +1020,12 @@ byId('empty').textContent = '正在查找 Git 仓库…';
 byId('empty').hidden = false;
 installTools();
 syncButtons();
-call('ready').then(setView).then(() => refresh()).catch(report);
+window.addEventListener('DOMContentLoaded', () => {
+  call('ready').then(initial => {
+    if (surface.contains('surface-change')) return showChangeDiff(initial.view);
+    if (surface.contains('surface-file')) return showFileHistory(initial.view);
+    restorePreferences(initial.preferences);
+    setView(initial.view);
+    return refresh(undefined, false);
+  }).catch(report);
+});

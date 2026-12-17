@@ -1,9 +1,42 @@
 let comparison;
 let comparisonRequest = 0;
 
+function batchActions() {
+  const rows = commits.filter(commit => selectedCommits.has(commit.hash));
+  const hashes = rows.map(commit => commit.hash);
+  const hasMerge = rows.some(commit => commit.parents.length > 1);
+  const operation = (label, action) => ({
+    label, enabled: !busy && !hasMerge, reason: hasMerge ? '请单独操作合并提交' : '',
+    run: () => operate(action, { hash: hashes[0], hashes })
+  });
+  const items = [operation('批量拣选…', 'cherryPick'), operation('批量还原…', 'revert')];
+  if (hashes.length === 2) {
+    const [after, before] = hashes;
+    items.push({ label: '比较两次提交', run: () => loadComparison({
+      before, after, baseName: before.slice(0, 8), targetName: after.slice(0, 8), revisions: true
+    }, true) });
+  }
+  items.push({ label: '取消多选', run: () => selectCommit(selectedHash) });
+  return items;
+}
+
+function renderBatchTools() {
+  const tools = byId('batchTools');
+  tools.hidden = selectedCommits.size < 2;
+  if (tools.hidden) return;
+  tools.replaceChildren(element('span', '', '已选 ' + selectedCommits.size + ' 条提交'));
+  for (const item of batchActions()) {
+    const control = button(item.label, '', () => Promise.resolve(item.run()).catch(report));
+    control.disabled = item.enabled === false;
+    control.title = item.reason || '';
+    tools.append(control);
+  }
+}
+
 function showComparisonView() {
   byId('comparison').hidden = !state || !comparison || view !== 'comparison';
   byId('comparisonTab').hidden = byId('closeComparison').hidden = !comparison;
+  byId('comparisonTab').textContent = comparison?.revisions ? '提交比较' : '分支比较';
   byId('comparisonTab').setAttribute('aria-pressed', String(view === 'comparison'));
 }
 
@@ -122,7 +155,7 @@ byId('comparisonTab').addEventListener('click', () => setView('comparison'));
 byId('closeComparison').addEventListener('click', clearComparison);
 byId('swapBranches').addEventListener('click', () => {
   const { before, after, baseName, targetName, allFiles } = comparison;
-  loadComparison({ before: after, after: before, baseName: targetName, targetName: baseName }, allFiles).catch(report);
+  loadComparison({ before: after, after: before, baseName: targetName, targetName: baseName, revisions: comparison.revisions }, allFiles).catch(report);
 });
 byId('comparisonCommitFiles').addEventListener('click', () => {
   comparison.allFiles = false;
@@ -156,6 +189,10 @@ byId('comparisonMore').addEventListener('click', async event => {
 function wireCommitMenu(row, commit, select) {
   row.setAttribute('aria-haspopup', 'menu');
   const show = async position => {
+    if (view === 'history' && selectedCommits.size > 1 && selectedCommits.has(commit.hash)) {
+      openPopup(batchActions(), row, position);
+      return;
+    }
     const repository = root;
     const { hash, parents } = commit;
     const invoke = (label, type, extra, enabled = true) => ({
@@ -187,6 +224,8 @@ function wireCommitMenu(row, commit, select) {
       invoke('与工作区比较…', 'compareWorking'),
       null,
       operation('将当前分支重置到此处…', 'reset', available => available.reset),
+      { label: '从此提交开始交互式变基…', enabled: false, eligible: available => available.interactiveRebase,
+        reason: '仅适用于当前本地分支历史中的提交', run: () => editRebasePlan(repository, hash) },
       operation('还原提交…' + merge, 'revert', available => available.revert),
       operation('撤销最新提交…', 'undo', available => parents.length === 1 && available.undo,
         '仅适用于有一个父提交、尚未发布的当前分支最新提交，且没有已跟踪改动'),
