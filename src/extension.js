@@ -1409,6 +1409,7 @@ function renderPage(webview, extensionUri, mode) {
   <div id="popup" class="popup" role="menu" hidden></div>
   <dialog id="workflow" aria-labelledby="workflowTitle"></dialog>
   <script nonce="${nonce}" src="${resource('graph.js')}"></script>
+  <script nonce="${nonce}" src="${resource('references.js')}"></script>
   <script nonce="${nonce}" src="${resource('controls.js')}"></script>
   <script nonce="${nonce}" src="${resource('tools-ui.js')}"></script>
   <script nonce="${nonce}" src="${resource('workbench.js')}"></script>

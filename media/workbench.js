@@ -458,11 +458,8 @@ function renderVisibleRows() {
       row.setAttribute('aria-description', membership);
       subject.title = subject.textContent + '\n' + membership;
     }
-    for (const item of labels.get(commit.hash) || []) {
-      const chip = element('span', 'chip ' + item.type, item.name);
-      chip.title = item.name;
-      subject.append(chip);
-    }
+    const references = labels.get(commit.hash);
+    const message = references ? renderMessage(subject, references) : subject;
     const author = element('span', 'metadata', commit.author);
     author.title = commit.author;
     author.classList.add('author-column');
@@ -472,7 +469,7 @@ function renderVisibleRows() {
     const hash = element('code', 'metadata', commit.hash.slice(0, 8));
     hash.title = commit.hash;
     hash.classList.add('hash-column');
-    row.append(graph, subject, author, date, hash);
+    row.append(graph, message, author, date, hash);
     row.dataset.index = index;
     row.style.top = index * logRowHeight + 'px';
     list.insertBefore(row, existing);

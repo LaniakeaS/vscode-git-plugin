@@ -1,6 +1,7 @@
 const branchOptions = { directories: true, tags: true, mine: false, click: 'filter' };
 const graphOptions = { sort: 'topo', firstParent: false, noMerges: false };
-const displayOptions = { details: true, refs: true, author: true, date: true, hash: true };
+const displayOptions = { details: true, refs: true, compactRefs: true, showTagNames: false, refsLeft: false,
+  author: true, date: true, hash: true };
 const disclosureState = new Map();
 let favorites;
 let myBranches = new Set();
@@ -365,7 +366,9 @@ function showGraphOptions(trigger) {
 function showLogSettings(trigger) {
   openPopup([
     { label: '分支面板', checked: !branchesHidden, run: () => setBranchVisibility(branchesHidden) },
-    ...[['details', '提交详情'], ['refs', '分支和标签标记'], ['author', '作者列'], ['date', '日期列'], ['hash', '哈希列']].map(([key, label]) => ({
+    ...[['details', '提交详情'], ['refs', '分支和标签标记'],
+      ['compactRefs', '紧凑引用视图'], ['showTagNames', '显示标签名称'], ['refsLeft', '在左侧显示引用'],
+      ['author', '作者列'], ['date', '日期列'], ['hash', '哈希列']].map(([key, label]) => ({
       label, checked: displayOptions[key], run: () => {
         displayOptions[key] = !displayOptions[key];
         savePreferences({ displayOptions });
